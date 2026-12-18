@@ -14,7 +14,8 @@ import type {
   RAGIndexStatus,
   RAGQueryResponse,
   RAGSearchResponse,
-  RAGSourceType
+  RAGSourceType,
+  RAGChatMessage
 } from '../types/index.ts';
 
 const TOKEN_KEY = 'factoryops_auth_token';
@@ -258,12 +259,56 @@ class ApiService {
     getDocuments: async (): Promise<RAGCustomDocument[]> => {
       return this.request<RAGCustomDocument[]>('/api/rag/documents');
     },
+    uploadFiles: async (params: {
+      files: File[];
+      category: string;
+      title?: string;
+      chunkSize?: number;
+      chunkOverlap?: number;
+    }): Promise<{
+      uploaded: Array<{ document: RAGCustomDocument; indexed: boolean; indexWarning: string | null }>;
+      failed: Array<{ filename: string; error: string }>;
+      summary: { total: number; succeeded: number; failed: number };
+    }> => {
+      const form = new FormData();
+      params.files.forEach(file => form.append('files', file));
+      form.append('category', params.category);
+      if (params.title) form.append('title', params.title);
+      if (params.chunkSize) form.append('chunkSize', String(params.chunkSize));
+      if (params.chunkOverlap !== undefined) form.append('chunkOverlap', String(params.chunkOverlap));
+      if (this.inspectingFactoryId) {
+        form.append('factory_id', this.inspectingFactoryId);
+      }
+
+      const token = this.getToken();
+      const headers: Record<string, string> = {};
+      if (token) headers['Authorization'] = `Bearer ${token}`;
+      if (this.inspectingFactoryId) headers['x-factory-id'] = this.inspectingFactoryId;
+
+      const url = this.inspectingFactoryId
+        ? `/api/rag/documents/upload?factory_id=${encodeURIComponent(this.inspectingFactoryId)}`
+        : '/api/rag/documents/upload';
+
+      const response = await fetch(url, {
+        method: 'POST',
+        headers,
+        body: form,
+      });
+
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(data?.error || `Upload failed with status ${response.status}`);
+      }
+      return data;
+    },
     addDocument: async (payload: {
       title: string;
       category: string;
       content: string;
       filename?: string;
       factory_id?: string;
+      chunkSize?: number;
+      chunkOverlap?: number;
     }): Promise<{ document: RAGCustomDocument; indexed: boolean; indexWarning: string | null }> => {
       return this.request<{ document: RAGCustomDocument; indexed: boolean; indexWarning: string | null }>(
         '/api/rag/documents',
@@ -273,8 +318,28 @@ class ApiService {
         }
       );
     },
+    reindexDocument: async (
+      id: string,
+      payload?: { chunkSize?: number; chunkOverlap?: number; force?: boolean }
+    ): Promise<{ document: RAGCustomDocument; newly_embedded: number; duration_ms: number }> => {
+      return this.request<{ document: RAGCustomDocument; newly_embedded: number; duration_ms: number }>(
+        `/api/rag/documents/${encodeURIComponent(id)}/reindex`,
+        {
+          method: 'POST',
+          body: JSON.stringify(payload || { force: true })
+        }
+      );
+    },
     deleteDocument: async (id: string): Promise<{ success: boolean; id: string }> => {
       return this.request<{ success: boolean; id: string }>(`/api/rag/documents/${encodeURIComponent(id)}`, {
+        method: 'DELETE'
+      });
+    },
+    getHistory: async (): Promise<{ messages: RAGChatMessage[] }> => {
+      return this.request<{ messages: RAGChatMessage[] }>('/api/rag/history');
+    },
+    clearHistory: async (): Promise<{ success: boolean }> => {
+      return this.request<{ success: boolean }>('/api/rag/history', {
         method: 'DELETE'
       });
     },
@@ -282,6 +347,7 @@ class ApiService {
       query: string;
       topK?: number;
       sourceTypes?: RAGSourceType[];
+      documentIds?: string[];
     }): Promise<RAGSearchResponse> => {
       return this.request<RAGSearchResponse>('/api/rag/search', {
         method: 'POST',
@@ -292,6 +358,7 @@ class ApiService {
       query: string;
       topK?: number;
       sourceTypes?: RAGSourceType[];
+      documentIds?: string[];
       history?: Array<{ role: 'user' | 'assistant'; content: string }>;
     }): Promise<RAGQueryResponse> => {
       return this.request<RAGQueryResponse>('/api/rag/query', {

@@ -5,6 +5,7 @@ import type {
   RAGChatMessage,
   RAGCitation,
   RAGCustomDocument,
+  RAGDocumentStatus,
   RAGIndexStatus,
   RAGSearchResponse,
   RAGSourceType,
@@ -33,6 +34,10 @@ import {
   AlertCircle,
   X,
   SlidersHorizontal,
+  HardDrive,
+  FileUp,
+  Filter,
+  Clock,
 } from 'lucide-react';
 
 type ActiveTab = 'chat' | 'search' | 'knowledge';
@@ -51,6 +56,13 @@ const SOURCE_META: Record<
   document: { label: 'Docs', badge: 'bg-purple-50 text-purple-800 border-purple-200', icon: FileText },
 };
 
+const STATUS_BADGE: Record<RAGDocumentStatus, { label: string; className: string }> = {
+  indexed: { label: 'Indexed', className: 'bg-emerald-50 text-emerald-800 border-emerald-200' },
+  processing: { label: 'Processing', className: 'bg-blue-50 text-blue-800 border-blue-200' },
+  pending: { label: 'Pending', className: 'bg-amber-50 text-amber-800 border-amber-200' },
+  failed: { label: 'Failed', className: 'bg-rose-50 text-rose-800 border-rose-200' },
+};
+
 const ALL_SOURCE_TYPES: RAGSourceType[] = [
   'sop',
   'machine',
@@ -61,6 +73,13 @@ const ALL_SOURCE_TYPES: RAGSourceType[] = [
   'data_quality',
   'document',
 ];
+
+function formatBytes(bytes?: number): string {
+  if (!bytes || bytes <= 0) return '—';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
 
 function getStarterPrompts(role?: string, isGlobal?: boolean): string[] {
   if (isGlobal) {
@@ -117,7 +136,7 @@ function renderInlineText(
             key={i}
             type="button"
             onClick={() => onSelectCitation(match)}
-            title={`${match.sourceId}: ${match.title}`}
+            title={`${match.documentName || match.title}${match.pageNumber ? ` (Page ${match.pageNumber})` : ''}`}
             className="inline-flex items-center px-1.5 py-0.2 mx-0.5 rounded text-[10px] font-mono font-bold bg-emerald-50 text-emerald-800 border border-emerald-200 hover:bg-emerald-600 hover:text-white hover:border-emerald-600 transition-colors align-baseline cursor-pointer"
           >
             {ref}
@@ -244,7 +263,8 @@ export const RAGAssistantPage: React.FC = () => {
 
   const [activeTab, setActiveTab] = useState<ActiveTab>('chat');
   const [selectedSources, setSelectedSources] = useState<RAGSourceType[]>([...ALL_SOURCE_TYPES]);
-  const [topK, setTopK] = useState<number>(6);
+  const [selectedDocIds, setSelectedDocIds] = useState<string[]>([]);
+  const [topK, setTopK] = useState<number>(5);
   const [showFilters, setShowFilters] = useState(false);
 
   // Index status & docs
@@ -252,10 +272,15 @@ export const RAGAssistantPage: React.FC = () => {
   const [documents, setDocuments] = useState<RAGCustomDocument[]>([]);
   const [isLoadingStatus, setIsLoadingStatus] = useState(false);
   const [isReindexing, setIsReindexing] = useState(false);
-  const [statusFeedback, setStatusFeedback] = useState<{ type: 'success' | 'error' | 'warning'; text: string } | null>(null);
+  const [reindexingDocId, setReindexingDocId] = useState<string | null>(null);
+  const [statusFeedback, setStatusFeedback] = useState<{
+    type: 'success' | 'error' | 'warning';
+    text: string;
+  } | null>(null);
 
-  // Chat state
+  // Chat state (persisted server-side)
   const [messages, setMessages] = useState<RAGChatMessage[]>([]);
+  const [isLoadingHistory, setIsLoadingHistory] = useState(false);
   const [question, setQuestion] = useState('');
   const [isQuerying, setIsQuerying] = useState(false);
   const [selectedCitation, setSelectedCitation] = useState<RAGCitation | null>(null);
@@ -267,13 +292,21 @@ export const RAGAssistantPage: React.FC = () => {
   const [isSearching, setIsSearching] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
 
-  // Upload Document Form state
+  // Multi-file Upload state (PDF, DOCX, TXT, MD, CSV, JSON)
+  const [pendingFiles, setPendingFiles] = useState<File[]>([]);
+  const [uploadCategory, setUploadCategory] = useState('Technical Manual');
+  const [chunkSize, setChunkSize] = useState<number>(1000);
+  const [chunkOverlap, setChunkOverlap] = useState<number>(200);
+  const [isDragging, setIsDragging] = useState(false);
+  const [isUploadingFiles, setIsUploadingFiles] = useState(false);
+  const multiFileInputRef = useRef<HTMLInputElement>(null);
+
+  // Paste Text Form state
+  const [showPasteForm, setShowPasteForm] = useState(false);
   const [docTitle, setDocTitle] = useState('');
   const [docCategory, setDocCategory] = useState('Troubleshooting Guide');
   const [docContent, setDocContent] = useState('');
-  const [docFilename, setDocFilename] = useState('');
-  const [isUploading, setIsUploading] = useState(false);
-  const fileInputRef = useRef<HTMLInputElement>(null);
+  const [isSavingText, setIsSavingText] = useState(false);
 
   const starterPrompts = useMemo(
     () => getStarterPrompts(user?.role, isGlobalSuperAdmin),
@@ -296,14 +329,26 @@ export const RAGAssistantPage: React.FC = () => {
     }
   }, []);
 
+  const loadChatHistory = useCallback(async () => {
+    setIsLoadingHistory(true);
+    try {
+      const res = await api.rag.getHistory();
+      setMessages(Array.isArray(res.messages) ? res.messages : []);
+    } catch {
+      // Keep local view empty on history load error
+    } finally {
+      setIsLoadingHistory(false);
+    }
+  }, []);
+
   useEffect(() => {
-    // Reset thread when switching factory context
-    setMessages([]);
     setSelectedCitation(null);
+    setSelectedDocIds([]);
     setSearchResult(null);
     setStatusFeedback(null);
     loadStatusAndDocs();
-  }, [activeFactory?.id, isGlobalSuperAdmin, loadStatusAndDocs]);
+    loadChatHistory();
+  }, [activeFactory?.id, isGlobalSuperAdmin, loadStatusAndDocs, loadChatHistory]);
 
   // Handle prefilled prompt from SOPsPage ("Ask AI about this SOP")
   useEffect(() => {
@@ -328,6 +373,22 @@ export const RAGAssistantPage: React.FC = () => {
       }
       return [...prev, source];
     });
+  };
+
+  const toggleDocFilter = (docId: string) => {
+    setSelectedDocIds(prev =>
+      prev.includes(docId) ? prev.filter(id => id !== docId) : [...prev, docId]
+    );
+  };
+
+  const handleClearChat = async () => {
+    setMessages([]);
+    setSelectedCitation(null);
+    try {
+      await api.rag.clearHistory();
+    } catch {
+      // ignore clear error silently
+    }
   };
 
   const handleAsk = async (promptOverride?: string) => {
@@ -356,6 +417,7 @@ export const RAGAssistantPage: React.FC = () => {
         query: text,
         topK,
         sourceTypes: selectedSources,
+        documentIds: selectedDocIds.length > 0 ? selectedDocIds : undefined,
         history: historyPayload,
       });
 
@@ -367,6 +429,7 @@ export const RAGAssistantPage: React.FC = () => {
         citations: response.citations,
         followUpQuestions: response.followUpQuestions,
         grounded: response.grounded,
+        noRelevantContext: response.noRelevantContext,
         stats: response.stats,
       };
 
@@ -374,7 +437,6 @@ export const RAGAssistantPage: React.FC = () => {
       if (response.citations.length > 0) {
         setSelectedCitation(response.citations[0]);
       }
-      // Refresh index metrics silently (newly embedded chunks may have been cached)
       api.rag.getStatus().then(setIndexStatus).catch(() => {});
     } catch (err: any) {
       const errorMsg: RAGChatMessage = {
@@ -402,6 +464,7 @@ export const RAGAssistantPage: React.FC = () => {
         query: q,
         topK: 10,
         sourceTypes: selectedSources,
+        documentIds: selectedDocIds.length > 0 ? selectedDocIds : undefined,
       });
       setSearchResult(res);
       if (res.results.length > 0) {
@@ -422,9 +485,10 @@ export const RAGAssistantPage: React.FC = () => {
     try {
       const res = await api.rag.reindex(force);
       setIndexStatus(res);
+      await loadStatusAndDocs();
       setStatusFeedback({
         type: 'success',
-        text: `Index synchronized: ${res.embedded_chunks}/${res.total_chunks} chunks embedded (${res.newly_embedded} newly computed in ${(res.duration_ms / 1000).toFixed(2)}s).`,
+        text: `Vector database synchronized: ${res.embedded_chunks}/${res.total_chunks} chunks embedded (${res.newly_embedded} newly computed in ${(res.duration_ms / 1000).toFixed(2)}s).`,
       });
     } catch (err: any) {
       setStatusFeedback({ type: 'error', text: err.message || 'Failed to re-index embeddings.' });
@@ -433,61 +497,124 @@ export const RAGAssistantPage: React.FC = () => {
     }
   };
 
-  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    if (file.size > 100 * 1024) {
-      setStatusFeedback({ type: 'error', text: 'File exceeds 100 KB limit for plain text ingestion.' });
-      return;
+  const handleReindexSingleDoc = async (doc: RAGCustomDocument) => {
+    if (reindexingDocId) return;
+    setReindexingDocId(doc.id);
+    setStatusFeedback(null);
+    try {
+      const res = await api.rag.reindexDocument(doc.id, {
+        chunkSize,
+        chunkOverlap,
+        force: true,
+      });
+      await loadStatusAndDocs();
+      setStatusFeedback({
+        type: 'success',
+        text: `Re-indexed "${res.document.title}" (${res.document.chunk_count} chunk${res.document.chunk_count === 1 ? '' : 's'}, ${res.newly_embedded} embedded in ${(res.duration_ms / 1000).toFixed(2)}s).`,
+      });
+    } catch (err: any) {
+      setStatusFeedback({ type: 'error', text: err.message || `Failed to re-index "${doc.title}".` });
+      loadStatusAndDocs();
+    } finally {
+      setReindexingDocId(null);
     }
-
-    const reader = new FileReader();
-    reader.onload = () => {
-      const text = typeof reader.result === 'string' ? reader.result : '';
-      setDocContent(text);
-      setDocFilename(file.name);
-      if (!docTitle.trim()) {
-        setDocTitle(file.name.replace(/\.[^/.]+$/, '').replace(/[_-]+/g, ' '));
-      }
-    };
-    reader.readAsText(file);
-    e.target.value = '';
   };
 
-  const handleAddDocument = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!docTitle.trim() || !docContent.trim() || isUploading) return;
+  const queueFiles = (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
+    const incoming = Array.from(fileList).slice(0, 10);
+    setPendingFiles(prev => {
+      const existingNames = new Set(prev.map(f => `${f.name}:${f.size}`));
+      const unique = incoming.filter(f => !existingNames.has(`${f.name}:${f.size}`));
+      return [...prev, ...unique].slice(0, 10);
+    });
+  };
 
-    setIsUploading(true);
+  const handleDrop = (e: React.DragEvent) => {
+    e.preventDefault();
+    setIsDragging(false);
+    queueFiles(e.dataTransfer.files);
+  };
+
+  const handleUploadPendingFiles = async () => {
+    if (pendingFiles.length === 0 || isUploadingFiles) return;
+    setIsUploadingFiles(true);
+    setStatusFeedback(null);
+
+    try {
+      const res = await api.rag.uploadFiles({
+        files: pendingFiles,
+        category: uploadCategory,
+        chunkSize,
+        chunkOverlap,
+      });
+
+      setPendingFiles([]);
+      await loadStatusAndDocs();
+
+      const warnings = res.uploaded
+        .filter(u => !u.indexed && u.indexWarning)
+        .map(u => `${u.document.title}: ${u.indexWarning}`);
+
+      if (res.failed.length > 0) {
+        const failDetail = res.failed.map(f => `${f.filename} (${f.error})`).join('; ');
+        setStatusFeedback({
+          type: res.uploaded.length > 0 ? 'warning' : 'error',
+          text: `Processed ${res.summary.succeeded}/${res.summary.total} file(s). Failed: ${failDetail}`,
+        });
+      } else if (warnings.length > 0) {
+        setStatusFeedback({
+          type: 'warning',
+          text: `Uploaded ${res.summary.succeeded} file(s), but indexing had warnings: ${warnings.join(' | ')}`,
+        });
+      } else {
+        setStatusFeedback({
+          type: 'success',
+          text: `Successfully uploaded, extracted, chunked, and embedded ${res.summary.succeeded} file(s) into the persistent vector database.`,
+        });
+      }
+    } catch (err: any) {
+      setStatusFeedback({ type: 'error', text: err.message || 'Multi-file upload failed.' });
+    } finally {
+      setIsUploadingFiles(false);
+    }
+  };
+
+  const handleAddTextDocument = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!docTitle.trim() || !docContent.trim() || isSavingText) return;
+
+    setIsSavingText(true);
     setStatusFeedback(null);
     try {
       const res = await api.rag.addDocument({
         title: docTitle.trim(),
         category: docCategory,
         content: docContent.trim(),
-        filename: docFilename || undefined,
+        chunkSize,
+        chunkOverlap,
       });
 
       setDocTitle('');
       setDocContent('');
-      setDocFilename('');
+      setShowPasteForm(false);
       await loadStatusAndDocs();
 
       if (res.indexed) {
         setStatusFeedback({
           type: 'success',
-          text: `"${res.document.title}" added (${res.document.chunk_count} chunk${res.document.chunk_count === 1 ? '' : 's'}) and embedded into the RAG index.`,
+          text: `"${res.document.title}" saved (${res.document.chunk_count} chunk${res.document.chunk_count === 1 ? '' : 's'}) and embedded into persistent vector storage.`,
         });
       } else {
         setStatusFeedback({
           type: 'warning',
-          text: res.indexWarning || `"${res.document.title}" saved. Re-index when embeddings are available.`,
+          text: res.indexWarning || `"${res.document.title}" saved as pending.`,
         });
       }
     } catch (err: any) {
-      setStatusFeedback({ type: 'error', text: err.message || 'Failed to upload knowledge document.' });
+      setStatusFeedback({ type: 'error', text: err.message || 'Failed to save document.' });
     } finally {
-      setIsUploading(false);
+      setIsSavingText(false);
     }
   };
 
@@ -495,7 +622,11 @@ export const RAGAssistantPage: React.FC = () => {
     try {
       await api.rag.deleteDocument(doc.id);
       setDocuments(prev => prev.filter(d => d.id !== doc.id));
-      setStatusFeedback({ type: 'success', text: `Removed "${doc.title}" from the knowledge base.` });
+      setSelectedDocIds(prev => prev.filter(id => id !== doc.id));
+      setStatusFeedback({
+        type: 'success',
+        text: `Deleted "${doc.title}" and pruned its orphaned vectors from storage.`,
+      });
       loadStatusAndDocs();
     } catch (err: any) {
       setStatusFeedback({ type: 'error', text: err.message || 'Failed to delete document.' });
@@ -518,8 +649,8 @@ export const RAGAssistantPage: React.FC = () => {
             <span>FactoryOps RAG Knowledge Assistant</span>
           </h1>
           <p className="text-xs text-slate-500 mt-0.5">
-            Hybrid vector + keyword retrieval grounded exclusively in{' '}
-            <strong className="text-slate-700">{scopeLabel}</strong> records
+            Persistent vector database + hybrid retrieval grounded in{' '}
+            <strong className="text-slate-700">{scopeLabel}</strong> documents &amp; records
           </p>
         </div>
 
@@ -557,6 +688,11 @@ export const RAGAssistantPage: React.FC = () => {
           >
             <Database className="w-3.5 h-3.5 text-emerald-600" />
             <span>Knowledge Base</span>
+            {documents.length > 0 && (
+              <span className="font-mono text-[10px] bg-slate-200/80 text-slate-700 px-1.5 rounded">
+                {documents.length}
+              </span>
+            )}
           </button>
         </div>
       </div>
@@ -569,7 +705,7 @@ export const RAGAssistantPage: React.FC = () => {
             <p className="font-semibold">Gemini API key required for vector embeddings &amp; answers</p>
             <p className="text-amber-800 mt-0.5">
               Please configure <span className="font-mono font-semibold">GEMINI_API_KEY</span> in{' '}
-              <strong>Settings &gt; Secrets</strong> to run semantic retrieval and grounded Q&amp;A. You can still upload and manage custom factory documents in the Knowledge Base tab.
+              <strong>Settings &gt; Secrets</strong> to generate embeddings and run grounded Q&amp;A.
             </p>
           </div>
         </div>
@@ -579,7 +715,7 @@ export const RAGAssistantPage: React.FC = () => {
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 items-start">
         {/* Left / Main Area (2 cols) */}
         <div className="lg:col-span-2 space-y-4">
-          {/* Source Filter Bar (shared for Chat & Retrieval Inspector) */}
+          {/* Source & Document Filter Bar (Chat & Retrieval Inspector) */}
           {(activeTab === 'chat' || activeTab === 'search') && (
             <div className="bg-white border border-slate-200 rounded-lg px-4 py-2.5 shadow-2xs space-y-2.5">
               <div className="flex items-center justify-between gap-2 flex-wrap">
@@ -591,12 +727,16 @@ export const RAGAssistantPage: React.FC = () => {
                   >
                     <SlidersHorizontal className="w-3.5 h-3.5 text-emerald-600" />
                     <span>
-                      Sources ({selectedSources.length}/{ALL_SOURCE_TYPES.length})
+                      {selectedDocIds.length > 0
+                        ? `Filtered to ${selectedDocIds.length} doc${selectedDocIds.length === 1 ? '' : 's'}`
+                        : `Sources (${selectedSources.length}/${ALL_SOURCE_TYPES.length})`}
                     </span>
                   </button>
                   <span className="text-slate-300">|</span>
                   <span className="text-[11px] text-slate-500">
-                    {indexStatus ? `${indexStatus.total_chunks} chunks indexed (${indexStatus.coverage_pct}% embedded)` : 'Loading index...'}
+                    {indexStatus
+                      ? `${indexStatus.total_chunks} chunks (${indexStatus.coverage_pct}% embedded)`
+                      : 'Loading index...'}
                   </span>
                 </div>
 
@@ -609,8 +749,8 @@ export const RAGAssistantPage: React.FC = () => {
                         onChange={e => setTopK(Number(e.target.value))}
                         className="bg-slate-50 border border-slate-200 rounded px-1.5 py-0.5 text-[11px] font-semibold text-slate-800 focus:outline-hidden"
                       >
-                        <option value={4}>4</option>
-                        <option value={6}>6</option>
+                        <option value={3}>3</option>
+                        <option value={5}>5</option>
                         <option value={8}>8</option>
                         <option value={10}>10</option>
                       </select>
@@ -619,50 +759,99 @@ export const RAGAssistantPage: React.FC = () => {
                   {activeTab === 'chat' && messages.length > 0 && (
                     <button
                       type="button"
-                      onClick={() => {
-                        setMessages([]);
-                        setSelectedCitation(null);
-                      }}
-                      className="inline-flex items-center gap-1 text-[11px] text-slate-500 hover:text-slate-900 font-medium"
+                      onClick={handleClearChat}
+                      className="inline-flex items-center gap-1 text-[11px] text-slate-500 hover:text-rose-600 font-medium"
                     >
                       <RotateCcw className="w-3 h-3" />
-                      <span>Clear</span>
+                      <span>Clear History</span>
                     </button>
                   )}
                 </div>
               </div>
 
               {showFilters && (
-                <div className="flex flex-wrap gap-1.5 pt-2 border-t border-slate-100">
-                  {ALL_SOURCE_TYPES.map(src => {
-                    const meta = SOURCE_META[src];
-                    const Icon = meta.icon;
-                    const active = selectedSources.includes(src);
-                    const count = indexStatus?.source_counts?.[src] ?? 0;
-                    return (
+                <div className="space-y-3 pt-2.5 border-t border-slate-100">
+                  <div>
+                    <div className="flex items-center justify-between mb-1.5">
+                      <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                        Source Categories
+                      </span>
                       <button
-                        key={src}
                         type="button"
-                        onClick={() => toggleSource(src)}
-                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-[11px] font-medium border transition-colors ${
-                          active
-                            ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
-                            : 'bg-slate-50 border-slate-200 text-slate-400 hover:text-slate-700'
-                        }`}
+                        onClick={() => {
+                          setSelectedSources([...ALL_SOURCE_TYPES]);
+                          setSelectedDocIds([]);
+                        }}
+                        className="text-[11px] text-emerald-700 hover:underline font-medium"
                       >
-                        <Icon className="w-3 h-3" />
-                        <span>{meta.label}</span>
-                        <span className="font-mono text-[10px] opacity-70">{count}</span>
+                        Reset all
                       </button>
-                    );
-                  })}
-                  <button
-                    type="button"
-                    onClick={() => setSelectedSources([...ALL_SOURCE_TYPES])}
-                    className="px-2 py-1 text-[11px] text-emerald-700 hover:underline font-medium"
-                  >
-                    Select all
-                  </button>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {ALL_SOURCE_TYPES.map(src => {
+                        const meta = SOURCE_META[src];
+                        const Icon = meta.icon;
+                        const active = selectedDocIds.length === 0 && selectedSources.includes(src);
+                        const count = indexStatus?.source_counts?.[src] ?? 0;
+                        return (
+                          <button
+                            key={src}
+                            type="button"
+                            onClick={() => {
+                              setSelectedDocIds([]);
+                              toggleSource(src);
+                            }}
+                            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-[11px] font-medium border transition-colors ${
+                              active
+                                ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
+                                : 'bg-slate-50 border-slate-200 text-slate-400 hover:text-slate-700'
+                            }`}
+                          >
+                            <Icon className="w-3 h-3" />
+                            <span>{meta.label}</span>
+                            <span className="font-mono text-[10px] opacity-70">{count}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Document-specific retrieval filter */}
+                  {documents.length > 0 && (
+                    <div>
+                      <div className="flex items-center gap-1.5 mb-1.5">
+                        <Filter className="w-3 h-3 text-purple-600" />
+                        <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                          Document-Specific Retrieval (Optional)
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {documents.map(doc => {
+                          const active = selectedDocIds.includes(doc.id);
+                          return (
+                            <button
+                              key={doc.id}
+                              type="button"
+                              onClick={() => toggleDocFilter(doc.id)}
+                              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-[11px] font-medium border transition-colors ${
+                                active
+                                  ? 'bg-purple-600 border-purple-600 text-white'
+                                  : 'bg-white border-slate-200 text-slate-700 hover:border-purple-300 hover:bg-purple-50'
+                              }`}
+                            >
+                              <FileText className="w-3 h-3 shrink-0" />
+                              <span className="truncate max-w-[180px]">{doc.title}</span>
+                              {doc.file_type && (
+                                <span className={`font-mono text-[9px] ${active ? 'text-purple-100' : 'text-slate-400'}`}>
+                                  {doc.file_type}
+                                </span>
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -672,19 +861,40 @@ export const RAGAssistantPage: React.FC = () => {
           {activeTab === 'chat' && (
             <div className="bg-white border border-slate-200 rounded-lg shadow-xs flex flex-col min-h-[540px] max-h-[72vh]">
               <div className="flex-1 overflow-y-auto p-5 space-y-5">
-                {messages.length === 0 ? (
-                  <div className="h-full flex flex-col justify-center py-8 px-2 space-y-6">
+                {isLoadingHistory ? (
+                  <div className="h-full flex items-center justify-center py-12 text-xs text-slate-500 gap-2">
+                    <RefreshCw className="w-4 h-4 text-emerald-600 animate-spin" />
+                    <span>Loading persisted conversation history...</span>
+                  </div>
+                ) : messages.length === 0 ? (
+                  <div className="h-full flex flex-col justify-center py-6 px-2 space-y-6">
                     <div className="text-center max-w-md mx-auto space-y-2">
                       <div className="w-11 h-11 rounded-xl bg-slate-900 text-emerald-400 flex items-center justify-center mx-auto shadow-xs">
                         <Sparkles className="w-5 h-5" />
                       </div>
                       <h2 className="text-base font-bold text-slate-900">
-                        Ask anything about your plant operations
+                        Ask anything about your uploaded documents &amp; plant data
                       </h2>
                       <p className="text-xs text-slate-500 leading-relaxed">
-                        Answers are retrieved from live SOPs, machine telemetry, incidents, work orders, maintenance logs, production summaries, and uploaded documents with clickable inline citations.
+                        Retrieves the top {topK} most relevant chunks from persistent vector storage with document name and page number citations.
                       </p>
                     </div>
+
+                    {documents.length === 0 && (
+                      <div className="max-w-lg mx-auto w-full p-3.5 rounded-lg bg-slate-50 border border-dashed border-slate-300 flex items-center justify-between gap-3">
+                        <div className="flex items-center gap-2.5 text-xs text-slate-600">
+                          <FileUp className="w-4 h-4 text-emerald-600 shrink-0" />
+                          <span>No custom PDF, DOCX, or TXT files uploaded yet for this factory.</span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setActiveTab('knowledge')}
+                          className="px-2.5 py-1 rounded bg-slate-900 text-white text-[11px] font-semibold hover:bg-emerald-700 shrink-0"
+                        >
+                          Upload Docs
+                        </button>
+                      </div>
+                    )}
 
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-w-2xl mx-auto w-full">
                       {starterPrompts.map((prompt, idx) => (
@@ -723,10 +933,21 @@ export const RAGAssistantPage: React.FC = () => {
                           </div>
                         </div>
                       ) : (
-                        <div className="w-full bg-slate-50/80 border border-slate-200 rounded-lg p-4 space-y-3">
+                        <div
+                          className={`w-full rounded-lg p-4 space-y-3 border ${
+                            msg.noRelevantContext
+                              ? 'bg-amber-50/60 border-amber-200'
+                              : 'bg-slate-50/80 border-slate-200'
+                          }`}
+                        >
                           <div className="flex items-center justify-between gap-2 border-b border-slate-200/70 pb-2">
                             <div className="flex items-center gap-1.5 text-[11px] font-semibold">
-                              {msg.grounded !== false ? (
+                              {msg.noRelevantContext ? (
+                                <span className="inline-flex items-center gap-1 text-amber-800">
+                                  <ShieldAlert className="w-3.5 h-3.5" />
+                                  <span>No Relevant Information Found in Documents</span>
+                                </span>
+                              ) : msg.grounded !== false ? (
                                 <span className="inline-flex items-center gap-1 text-emerald-700">
                                   <ShieldCheck className="w-3.5 h-3.5" />
                                   <span>Grounded Answer</span>
@@ -751,16 +972,17 @@ export const RAGAssistantPage: React.FC = () => {
                             onSelectCitation={setSelectedCitation}
                           />
 
-                          {/* Citation Chips */}
+                          {/* Citation Chips with Document Name & Page Number */}
                           {msg.citations && msg.citations.length > 0 && (
                             <div className="pt-2 border-t border-slate-200/70 space-y-1.5">
                               <div className="text-[10px] font-semibold text-slate-500 uppercase tracking-wider">
-                                Retrieved Sources ({msg.citations.length})
+                                Source References ({msg.citations.length})
                               </div>
                               <div className="flex flex-wrap gap-1.5">
                                 {msg.citations.map(c => {
                                   const meta = SOURCE_META[c.sourceType];
                                   const isSelected = selectedCitation?.id === c.id;
+                                  const label = c.documentName || c.sourceId;
                                   return (
                                     <button
                                       key={c.ref}
@@ -773,7 +995,12 @@ export const RAGAssistantPage: React.FC = () => {
                                       }`}
                                     >
                                       <span className="font-mono font-bold text-[10px]">{c.ref}</span>
-                                      <span className="truncate max-w-[140px]">{c.sourceId}</span>
+                                      <span className="truncate max-w-[160px]">{label}</span>
+                                      {c.pageNumber && (
+                                        <span className={`font-mono text-[10px] ${isSelected ? 'text-emerald-100' : 'text-slate-500'}`}>
+                                          p.{c.pageNumber}
+                                        </span>
+                                      )}
                                       <span className={`font-mono text-[10px] ${isSelected ? 'text-emerald-100' : 'text-slate-400'}`}>
                                         {Math.round(c.score * 100)}%
                                       </span>
@@ -813,7 +1040,9 @@ export const RAGAssistantPage: React.FC = () => {
                 {isQuerying && (
                   <div className="bg-slate-50 border border-slate-200 rounded-lg p-4 flex items-center gap-2.5 text-xs text-slate-600">
                     <RefreshCw className="w-4 h-4 text-emerald-600 animate-spin" />
-                    <span>Embedding query, retrieving top factory chunks, and generating grounded answer...</span>
+                    <span>
+                      Embedding query, retrieving top {topK} chunks from vector store, and generating grounded answer...
+                    </span>
                   </div>
                 )}
 
@@ -832,7 +1061,11 @@ export const RAGAssistantPage: React.FC = () => {
                   type="text"
                   value={question}
                   onChange={e => setQuestion(e.target.value)}
-                  placeholder={`Ask about SOPs, machines, incidents, or work orders in ${isGlobalSuperAdmin ? 'all factories' : activeFactory?.name || 'this factory'}...`}
+                  placeholder={
+                    selectedDocIds.length > 0
+                      ? `Ask a question across ${selectedDocIds.length} selected document(s)...`
+                      : `Ask about uploaded docs, SOPs, machines, or incidents...`
+                  }
                   className="flex-1 bg-slate-50 border border-slate-200 rounded-md px-3.5 py-2.5 text-xs text-slate-900 placeholder:text-slate-400 focus:outline-hidden focus:border-emerald-600 focus:bg-white"
                   disabled={isQuerying}
                 />
@@ -861,7 +1094,7 @@ export const RAGAssistantPage: React.FC = () => {
                     type="text"
                     value={searchQuery}
                     onChange={e => setSearchQuery(e.target.value)}
-                    placeholder="Test hybrid retrieval (e.g., 'hydraulic pressure alert', 'CNC LOTO', 'ORN-FRG-02')..."
+                    placeholder="Test semantic + lexical retrieval (e.g., 'hydraulic pressure alert', 'CNC LOTO')..."
                     className="w-full bg-slate-50 border border-slate-200 rounded-md pl-9 pr-3 py-2 text-xs text-slate-900 focus:outline-hidden focus:border-emerald-600 focus:bg-white"
                   />
                 </div>
@@ -918,9 +1151,9 @@ export const RAGAssistantPage: React.FC = () => {
                                 <span>{meta.label}</span>
                               </span>
                               <span className="font-mono text-[10px] text-slate-500">{item.sourceId}</span>
-                              {item.machineId && (
-                                <span className="font-mono text-[10px] text-slate-600 bg-slate-100 px-1.5 py-0.5 rounded">
-                                  {item.machineId}
+                              {item.pageNumber && (
+                                <span className="font-mono text-[10px] text-emerald-700 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded">
+                                  Page {item.pageNumber}
                                 </span>
                               )}
                             </div>
@@ -971,13 +1204,13 @@ export const RAGAssistantPage: React.FC = () => {
 
               {!searchResult && !isSearching && !searchError && (
                 <div className="bg-white border border-slate-200 rounded-lg p-10 text-center text-xs text-slate-500">
-                  Run a query above to inspect exact vector similarity and lexical keyword rankings before generation.
+                  Run a query above to inspect exact vector similarity, page numbers, and lexical keyword rankings before generation.
                 </div>
               )}
             </div>
           )}
 
-          {/* TAB 3: KNOWLEDGE BASE & DOC INGESTION */}
+          {/* TAB 3: KNOWLEDGE BASE & MULTI-FILE DOCUMENT MANAGEMENT */}
           {activeTab === 'knowledge' && (
             <div className="space-y-4">
               {statusFeedback && (
@@ -1007,21 +1240,21 @@ export const RAGAssistantPage: React.FC = () => {
               {/* Index Metrics Row */}
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                 <div className="bg-white border border-slate-200 rounded-lg p-3.5 shadow-2xs">
-                  <div className="text-[11px] text-slate-500 font-medium">Indexed Documents</div>
+                  <div className="text-[11px] text-slate-500 font-medium">Indexed Docs</div>
                   <div className="text-xl font-bold font-mono text-slate-900 mt-1">
                     {indexStatus?.total_documents ?? '—'}
                   </div>
                 </div>
                 <div className="bg-white border border-slate-200 rounded-lg p-3.5 shadow-2xs">
-                  <div className="text-[11px] text-slate-500 font-medium">Searchable Chunks</div>
+                  <div className="text-[11px] text-slate-500 font-medium">Total Chunks</div>
                   <div className="text-xl font-bold font-mono text-slate-900 mt-1">
                     {indexStatus?.total_chunks ?? '—'}
                   </div>
                 </div>
                 <div className="bg-white border border-slate-200 rounded-lg p-3.5 shadow-2xs">
-                  <div className="text-[11px] text-slate-500 font-medium">Embedded Vectors</div>
+                  <div className="text-[11px] text-slate-500 font-medium">Persisted Vectors</div>
                   <div className="text-xl font-bold font-mono text-emerald-700 mt-1">
-                    {indexStatus?.embedded_chunks ?? '—'}
+                    {indexStatus?.total_persistent_vectors ?? indexStatus?.embedded_chunks ?? '—'}
                   </div>
                 </div>
                 <div className="bg-white border border-slate-200 rounded-lg p-3.5 shadow-2xs">
@@ -1032,15 +1265,18 @@ export const RAGAssistantPage: React.FC = () => {
                 </div>
               </div>
 
-              {/* Index Controls */}
+              {/* Persistent Storage & Re-index Bar */}
               <div className="bg-white border border-slate-200 rounded-lg p-4 shadow-2xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div className="space-y-0.5">
-                  <h3 className="text-xs font-bold text-slate-900">Vector Index Management</h3>
+                  <h3 className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
+                    <HardDrive className="w-3.5 h-3.5 text-emerald-600" />
+                    <span>Persistent Vector Database</span>
+                  </h3>
                   <p className="text-[11px] text-slate-500">
                     Models: <span className="font-mono text-slate-700">{indexStatus?.embedding_model || 'gemini-embedding-2'}</span> •{' '}
                     <span className="font-mono text-slate-700">{indexStatus?.generation_model || 'gemini-4-hydrogen'}</span>
                     {indexStatus?.last_indexed_at && (
-                      <> • Last synced {new Date(indexStatus.last_indexed_at).toLocaleTimeString()}</>
+                      <> • Synced {new Date(indexStatus.last_indexed_at).toLocaleTimeString()}</>
                     )}
                   </p>
                 </div>
@@ -1065,140 +1301,308 @@ export const RAGAssistantPage: React.FC = () => {
                 </div>
               </div>
 
-              {/* Upload / Add Custom Document Form */}
-              <form onSubmit={handleAddDocument} className="bg-white border border-slate-200 rounded-lg p-5 shadow-2xs space-y-4">
-                <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-3">
+              {/* Multi-File Upload Zone (PDF, DOCX, TXT, MD, CSV, JSON) */}
+              <div className="bg-white border border-slate-200 rounded-lg p-5 shadow-2xs space-y-4">
+                <div className="flex items-start justify-between gap-3 border-b border-slate-100 pb-3">
                   <div>
-                    <h3 className="text-sm font-bold text-slate-900">Ingest Knowledge Document</h3>
+                    <h3 className="text-sm font-bold text-slate-900">Upload Documents (PDF, DOCX, TXT, MD, CSV)</h3>
                     <p className="text-[11px] text-slate-500">
-                      Add troubleshooting guides, manuals, shift memos, or policies to chunk and index for this factory
+                      Upload up to 10 files at once (10 MB max each). Pages are extracted, cleaned, chunked, and persisted with vector embeddings.
                     </p>
                   </div>
-                  <div>
-                    <input
-                      ref={fileInputRef}
-                      type="file"
-                      accept=".txt,.md,.csv,.json"
-                      onChange={handleFileUpload}
-                      className="hidden"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => fileInputRef.current?.click()}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-slate-100 hover:bg-slate-200 border border-slate-200 text-slate-800 text-xs font-semibold transition-colors"
-                    >
-                      <Upload className="w-3.5 h-3.5 text-emerald-600" />
-                      <span>Upload File</span>
-                    </button>
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                  <div className="sm:col-span-2">
-                    <label className="block text-[11px] font-semibold text-slate-700 mb-1">Title</label>
-                    <input
-                      type="text"
-                      required
-                      value={docTitle}
-                      onChange={e => setDocTitle(e.target.value)}
-                      placeholder="e.g., CNC Spindle Bearing Replacement Guide"
-                      className="w-full bg-slate-50 border border-slate-200 rounded-md px-3 py-2 text-xs text-slate-900 focus:outline-hidden focus:border-emerald-600 focus:bg-white"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[11px] font-semibold text-slate-700 mb-1">Category</label>
-                    <select
-                      value={docCategory}
-                      onChange={e => setDocCategory(e.target.value)}
-                      className="w-full bg-slate-50 border border-slate-200 rounded-md px-3 py-2 text-xs text-slate-900 focus:outline-hidden focus:border-emerald-600 focus:bg-white"
-                    >
-                      <option value="Troubleshooting Guide">Troubleshooting Guide</option>
-                      <option value="Escalation Guide">Escalation Guide</option>
-                      <option value="Equipment Manual">Equipment Manual</option>
-                      <option value="Safety Bulletin">Safety Bulletin</option>
-                      <option value="Shift Memo">Shift Memo</option>
-                      <option value="Quality Spec">Quality Spec</option>
-                    </select>
-                  </div>
-                </div>
-
-                <div>
-                  <div className="flex items-center justify-between mb-1">
-                    <label className="block text-[11px] font-semibold text-slate-700">
-                      Document Content
-                    </label>
-                    {docFilename && (
-                      <span className="text-[10px] font-mono text-emerald-700 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded">
-                        Loaded: {docFilename}
-                      </span>
-                    )}
-                  </div>
-                  <textarea
-                    required
-                    rows={5}
-                    value={docContent}
-                    onChange={e => setDocContent(e.target.value)}
-                    placeholder="Paste plain text, Markdown, or CSV content. Long documents are automatically split into overlapping chunks..."
-                    className="w-full bg-slate-50 border border-slate-200 rounded-md px-3 py-2 text-xs text-slate-900 focus:outline-hidden focus:border-emerald-600 focus:bg-white font-mono"
-                  />
-                </div>
-
-                <div className="flex items-center justify-between">
-                  <span className="text-[11px] text-slate-400">
-                    {docContent.length.toLocaleString()} / 50,000 chars
-                  </span>
                   <button
-                    type="submit"
-                    disabled={isUploading || !docTitle.trim() || !docContent.trim()}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-md bg-emerald-700 hover:bg-emerald-800 disabled:bg-slate-300 text-white text-xs font-semibold transition-colors"
+                    type="button"
+                    onClick={() => setShowPasteForm(v => !v)}
+                    className="text-[11px] font-semibold text-emerald-700 hover:underline shrink-0"
                   >
-                    {isUploading ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Database className="w-3.5 h-3.5" />}
-                    <span>Save &amp; Index Document</span>
+                    {showPasteForm ? 'Hide paste box' : '+ Paste text'}
                   </button>
                 </div>
-              </form>
 
-              {/* Existing Custom Documents */}
+                {/* Chunking Configuration Controls */}
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 bg-slate-50 border border-slate-200 rounded-md p-3">
+                  <div>
+                    <label className="block text-[10px] font-semibold uppercase tracking-wider text-slate-500 mb-1">
+                      Category
+                    </label>
+                    <select
+                      value={uploadCategory}
+                      onChange={e => setUploadCategory(e.target.value)}
+                      className="w-full bg-white border border-slate-200 rounded px-2.5 py-1.5 text-xs text-slate-900 focus:outline-hidden focus:border-emerald-600"
+                    >
+                      <option value="Technical Manual">Technical Manual</option>
+                      <option value="SOP Document">SOP Document</option>
+                      <option value="Troubleshooting Guide">Troubleshooting Guide</option>
+                      <option value="Safety Bulletin">Safety Bulletin</option>
+                      <option value="Quality Report">Quality Report</option>
+                      <option value="Dataset / Log">Dataset / Log</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-semibold uppercase tracking-wider text-slate-500 mb-1">
+                      Chunk Size (chars)
+                    </label>
+                    <input
+                      type="number"
+                      min={200}
+                      max={4000}
+                      step={100}
+                      value={chunkSize}
+                      onChange={e => setChunkSize(Number(e.target.value) || 1000)}
+                      className="w-full bg-white border border-slate-200 rounded px-2.5 py-1.5 text-xs font-mono text-slate-900 focus:outline-hidden focus:border-emerald-600"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-semibold uppercase tracking-wider text-slate-500 mb-1">
+                      Chunk Overlap (chars)
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={Math.floor(chunkSize / 2)}
+                      step={50}
+                      value={chunkOverlap}
+                      onChange={e => setChunkOverlap(Number(e.target.value) || 0)}
+                      className="w-full bg-white border border-slate-200 rounded px-2.5 py-1.5 text-xs font-mono text-slate-900 focus:outline-hidden focus:border-emerald-600"
+                    />
+                  </div>
+                </div>
+
+                {/* Dropzone */}
+                <div
+                  onDragOver={e => {
+                    e.preventDefault();
+                    setIsDragging(true);
+                  }}
+                  onDragLeave={() => setIsDragging(false)}
+                  onDrop={handleDrop}
+                  onClick={() => multiFileInputRef.current?.click()}
+                  className={`border-2 border-dashed rounded-lg p-6 text-center cursor-pointer transition-colors ${
+                    isDragging
+                      ? 'border-emerald-500 bg-emerald-50/70'
+                      : 'border-slate-300 bg-slate-50/50 hover:border-emerald-400 hover:bg-emerald-50/30'
+                  }`}
+                >
+                  <input
+                    ref={multiFileInputRef}
+                    type="file"
+                    multiple
+                    accept=".pdf,.docx,.txt,.md,.csv,.json"
+                    onChange={e => {
+                      queueFiles(e.target.files);
+                      e.target.value = '';
+                    }}
+                    className="hidden"
+                  />
+                  <Upload className="w-6 h-6 text-emerald-600 mx-auto mb-2" />
+                  <p className="text-xs font-semibold text-slate-800">
+                    Drag &amp; drop files here, or click to browse
+                  </p>
+                  <p className="text-[11px] text-slate-500 mt-0.5">
+                    Supports PDF (with page tracking), DOCX, TXT, Markdown, CSV, JSON
+                  </p>
+                </div>
+
+                {/* Queued Files */}
+                {pendingFiles.length > 0 && (
+                  <div className="space-y-2">
+                    <div className="space-y-1.5">
+                      {pendingFiles.map((file, idx) => (
+                        <div
+                          key={`${file.name}-${idx}`}
+                          className="flex items-center justify-between gap-2 px-3 py-2 bg-slate-50 border border-slate-200 rounded text-xs"
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <FileText className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                            <span className="font-medium text-slate-800 truncate">{file.name}</span>
+                            <span className="font-mono text-[10px] text-slate-500 shrink-0">
+                              {formatBytes(file.size)}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setPendingFiles(prev => prev.filter((_, i) => i !== idx))}
+                            className="text-slate-400 hover:text-rose-600"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+
+                    <div className="flex justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setPendingFiles([])}
+                        className="px-3 py-1.5 text-xs font-semibold text-slate-600 hover:text-slate-900"
+                      >
+                        Clear Queue
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleUploadPendingFiles}
+                        disabled={isUploadingFiles}
+                        className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-md bg-emerald-700 hover:bg-emerald-800 disabled:bg-slate-300 text-white text-xs font-semibold transition-colors"
+                      >
+                        {isUploadingFiles ? (
+                          <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Database className="w-3.5 h-3.5" />
+                        )}
+                        <span>
+                          Upload &amp; Index {pendingFiles.length} File{pendingFiles.length === 1 ? '' : 's'}
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* Optional Paste Text Form */}
+                {showPasteForm && (
+                  <form
+                    onSubmit={handleAddTextDocument}
+                    className="pt-4 border-t border-slate-200 space-y-3"
+                  >
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                      <div className="sm:col-span-2">
+                        <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                          Document Title
+                        </label>
+                        <input
+                          type="text"
+                          required
+                          value={docTitle}
+                          onChange={e => setDocTitle(e.target.value)}
+                          placeholder="e.g., CNC Spindle Bearing Replacement Guide"
+                          className="w-full bg-slate-50 border border-slate-200 rounded-md px-3 py-2 text-xs text-slate-900 focus:outline-hidden focus:border-emerald-600 focus:bg-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                          Category
+                        </label>
+                        <select
+                          value={docCategory}
+                          onChange={e => setDocCategory(e.target.value)}
+                          className="w-full bg-slate-50 border border-slate-200 rounded-md px-3 py-2 text-xs text-slate-900 focus:outline-hidden focus:border-emerald-600 focus:bg-white"
+                        >
+                          <option value="Troubleshooting Guide">Troubleshooting Guide</option>
+                          <option value="Escalation Guide">Escalation Guide</option>
+                          <option value="Equipment Manual">Equipment Manual</option>
+                          <option value="Safety Bulletin">Safety Bulletin</option>
+                          <option value="Shift Memo">Shift Memo</option>
+                        </select>
+                      </div>
+                    </div>
+                    <textarea
+                      required
+                      rows={4}
+                      value={docContent}
+                      onChange={e => setDocContent(e.target.value)}
+                      placeholder="Paste plain text or Markdown content..."
+                      className="w-full bg-slate-50 border border-slate-200 rounded-md px-3 py-2 text-xs text-slate-900 font-mono focus:outline-hidden focus:border-emerald-600 focus:bg-white"
+                    />
+                    <div className="flex justify-end">
+                      <button
+                        type="submit"
+                        disabled={isSavingText || !docTitle.trim() || !docContent.trim()}
+                        className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-md bg-slate-900 hover:bg-emerald-700 disabled:bg-slate-300 text-white text-xs font-semibold transition-colors"
+                      >
+                        {isSavingText ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Database className="w-3.5 h-3.5" />}
+                        <span>Save &amp; Index Text</span>
+                      </button>
+                    </div>
+                  </form>
+                )}
+              </div>
+
+              {/* Document Registry List */}
               <div className="bg-white border border-slate-200 rounded-lg shadow-2xs overflow-hidden">
                 <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between">
                   <h3 className="text-xs font-bold text-slate-900">
-                    Custom Factory Knowledge Documents ({documents.length})
+                    Uploaded &amp; Managed Documents ({documents.length})
                   </h3>
+                  <span className="text-[10px] text-slate-500">Persists across restarts</span>
                 </div>
                 {documents.length === 0 ? (
-                  <div className="p-6 text-center text-xs text-slate-500">
-                    No custom documents uploaded for this scope yet. Standard SOPs, machines, incidents, and maintenance logs are indexed automatically.
+                  <div className="p-8 text-center text-xs text-slate-500">
+                    No custom documents uploaded for this scope yet. Upload PDF, DOCX, TXT, or CSV files above to index them.
                   </div>
                 ) : (
                   <div className="divide-y divide-slate-100">
-                    {documents.map(doc => (
-                      <div key={doc.id} className="p-4 flex items-start justify-between gap-3 hover:bg-slate-50/60">
-                        <div className="min-w-0 space-y-1">
-                          <div className="flex items-center gap-2 flex-wrap">
-                            <span className="text-xs font-bold text-slate-900">{doc.title}</span>
-                            <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-purple-50 text-purple-800 border border-purple-200">
-                              {doc.category}
-                            </span>
-                            <span className="text-[10px] font-mono text-slate-500">
-                              {doc.chunk_count} chunk{doc.chunk_count === 1 ? '' : 's'}
-                            </span>
+                    {documents.map(doc => {
+                      const statusMeta = STATUS_BADGE[doc.status] || STATUS_BADGE.pending;
+                      const isThisReindexing = reindexingDocId === doc.id;
+                      return (
+                        <div key={doc.id} className="p-4 flex items-start justify-between gap-3 hover:bg-slate-50/60">
+                          <div className="min-w-0 space-y-1.5 flex-1">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="text-xs font-bold text-slate-900">{doc.title}</span>
+                              <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded border ${statusMeta.className}`}>
+                                {statusMeta.label}
+                              </span>
+                              <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200">
+                                {doc.file_type || 'DOC'}
+                              </span>
+                              <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-purple-50 text-purple-800 border border-purple-200">
+                                {doc.category}
+                              </span>
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-slate-500 font-mono">
+                              <span>ID: {doc.id}</span>
+                              <span>{doc.chunk_count} chunk{doc.chunk_count === 1 ? '' : 's'}</span>
+                              {doc.page_count ? <span>{doc.page_count} page{doc.page_count === 1 ? '' : 's'}</span> : null}
+                              {doc.file_size_bytes ? <span>{formatBytes(doc.file_size_bytes)}</span> : null}
+                              {doc.chunk_size ? (
+                                <span>
+                                  {doc.chunk_size}/{doc.chunk_overlap ?? 0} cfg
+                                </span>
+                              ) : null}
+                            </div>
+
+                            <div className="flex items-center gap-1.5 text-[10px] text-slate-400">
+                              <Clock className="w-3 h-3" />
+                              <span>Uploaded {new Date(doc.created_at).toLocaleString()}</span>
+                              <span>•</span>
+                              <span>{doc.uploaded_by}</span>
+                              {doc.filename && (
+                                <>
+                                  <span>•</span>
+                                  <span className="truncate max-w-[200px]">{doc.filename}</span>
+                                </>
+                              )}
+                            </div>
+
+                            {doc.error_message && (
+                              <div className="text-[11px] text-rose-700 bg-rose-50 border border-rose-200 rounded px-2 py-1">
+                                {doc.error_message}
+                              </div>
+                            )}
                           </div>
-                          <p className="text-[11px] text-slate-600 line-clamp-2">{doc.content}</p>
-                          <div className="text-[10px] text-slate-400">
-                            {doc.filename ? `${doc.filename} • ` : ''}
-                            Added by {doc.uploaded_by} • {doc.factory_id}
+
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => handleReindexSingleDoc(doc)}
+                              disabled={isThisReindexing}
+                              title="Re-index document with current chunk settings"
+                              className="p-1.5 text-slate-400 hover:text-emerald-700 hover:bg-emerald-50 rounded transition-colors"
+                            >
+                              <RefreshCw className={`w-4 h-4 ${isThisReindexing ? 'animate-spin text-emerald-600' : ''}`} />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteDocument(doc)}
+                              title="Delete document and remove vectors"
+                              className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded transition-colors"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
                           </div>
                         </div>
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteDocument(doc)}
-                          title="Delete document"
-                          className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded transition-colors shrink-0"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -1233,11 +1637,17 @@ export const RAGAssistantPage: React.FC = () => {
                   <span className={`text-[10px] font-semibold px-2 py-0.5 rounded border ${SOURCE_META[selectedCitation.sourceType].badge}`}>
                     {SOURCE_META[selectedCitation.sourceType].label}
                   </span>
-                  <span className="font-mono text-[11px] text-slate-500">{selectedCitation.sourceId}</span>
+                  {selectedCitation.pageNumber && (
+                    <span className="font-mono text-[10px] font-semibold px-2 py-0.5 rounded bg-slate-100 text-slate-800 border border-slate-200">
+                      Page {selectedCitation.pageNumber}
+                    </span>
+                  )}
                 </div>
 
                 <div>
-                  <h4 className="text-sm font-bold text-slate-900 leading-snug">{selectedCitation.title}</h4>
+                  <h4 className="text-sm font-bold text-slate-900 leading-snug">
+                    {selectedCitation.documentName || selectedCitation.title}
+                  </h4>
                   <p className="text-[11px] text-slate-500 mt-0.5">{selectedCitation.section}</p>
                 </div>
 
@@ -1264,6 +1674,9 @@ export const RAGAssistantPage: React.FC = () => {
 
                 <div className="text-[11px] text-slate-500 space-y-1">
                   <div>
+                    Source ID: <strong className="font-mono text-slate-800">{selectedCitation.sourceId}</strong>
+                  </div>
+                  <div>
                     Plant: <strong className="text-slate-800">{selectedCitation.factoryName}</strong> ({selectedCitation.factoryId})
                   </div>
                   {selectedCitation.machineId && (
@@ -1283,7 +1696,7 @@ export const RAGAssistantPage: React.FC = () => {
               <div className="text-center py-8 px-2 space-y-2">
                 <BookOpen className="w-6 h-6 text-slate-300 mx-auto" />
                 <p className="text-xs text-slate-500 leading-relaxed">
-                  Click any inline <span className="font-mono font-semibold text-emerald-700">[S1]</span> citation badge or retrieval result to inspect the exact source chunk and relevance scores.
+                  Click any inline <span className="font-mono font-semibold text-emerald-700">[S1]</span> citation badge or retrieval result to inspect the exact document chunk, page number, and relevance scores.
                 </p>
               </div>
             )}

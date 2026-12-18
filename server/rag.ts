@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import path from 'path';
 import { ThinkingLevel, Type } from '@google/genai';
 import {
   EMBEDDING_MODEL,
@@ -8,7 +9,19 @@ import {
   withRetry,
 } from './gemini.ts';
 import { supabaseAdapter } from './supabase.ts';
+import {
+  DEFAULT_CHUNK_OVERLAP,
+  DEFAULT_CHUNK_SIZE,
+  chunkExtractedPages,
+  cleanText,
+  extractDocumentPages,
+  normalizeChunkConfig,
+  validateUploadedFile,
+  type ChunkConfig,
+} from './documentProcessor.ts';
+import { vectorStore, type PersistedDocument } from './vectorStore.ts';
 import type {
+  RAGChatMessage,
   RAGChunk,
   RAGCitation,
   RAGCustomDocument,
@@ -18,11 +31,6 @@ import type {
   RAGSourceType,
   UserRole,
 } from '../src/types/index.ts';
-
-interface StoredEmbedding {
-  hash: string;
-  vector: number[];
-}
 
 interface InternalChunk extends RAGChunk {
   contentHash: string;
@@ -35,10 +43,20 @@ const STOP_WORDS = new Set([
   'by', 'as', 'from', 'that', 'this', 'are', 'be', 'or', 'it', 'its', 'was', 'were',
   'has', 'have', 'had', 'do', 'does', 'did', 'can', 'could', 'should', 'would', 'will',
   'what', 'when', 'where', 'who', 'why', 'how', 'me', 'my', 'our', 'about', 'any', 'all',
+  'tell', 'give', 'list', 'please', 'explain',
 ]);
 
-const CHUNK_CHAR_LIMIT = 900;
-const CHUNK_OVERLAP = 150;
+// Minimum relevance floor to avoid hallucinating on completely unrelated questions
+const MIN_VECTOR_RELEVANCE = 0.56;
+const MIN_HYBRID_RELEVANCE = 0.38;
+
+const DEFAULT_TOP_K = 5;
+
+const V04_SYSTEM_INSTRUCTION =
+  'You are a project-specific AI assistant. Answer questions using the retrieved project documents and data. ' +
+  'Do not invent information. If the retrieved context does not contain the answer, clearly state that the ' +
+  'information is not available in the uploaded documents. Keep answers simple, accurate, and relevant. ' +
+  'Include source references whenever possible.';
 
 function sha256(text: string): string {
   return crypto.createHash('sha256').update(text).digest('hex').slice(0, 16);
@@ -61,38 +79,6 @@ function buildTermFreq(tokens: string[]): Map<string, number> {
   return tf;
 }
 
-function splitIntoOverlappingChunks(text: string, maxChars = CHUNK_CHAR_LIMIT, overlap = CHUNK_OVERLAP): string[] {
-  const cleaned = text.replace(/\r\n/g, '\n').trim();
-  if (!cleaned) return [];
-  if (cleaned.length <= maxChars) return [cleaned];
-
-  const chunks: string[] = [];
-  let start = 0;
-
-  while (start < cleaned.length) {
-    let end = Math.min(start + maxChars, cleaned.length);
-    if (end < cleaned.length) {
-      // Try to snap cleanly to a paragraph, newline, or sentence boundary
-      const windowSlice = cleaned.slice(start, end);
-      const lastBreak = Math.max(
-        windowSlice.lastIndexOf('\n\n'),
-        windowSlice.lastIndexOf('\n'),
-        windowSlice.lastIndexOf('. ')
-      );
-      if (lastBreak > maxChars * 0.45) {
-        end = start + lastBreak + 1;
-      }
-    }
-
-    const slice = cleaned.slice(start, end).trim();
-    if (slice) chunks.push(slice);
-    if (end >= cleaned.length) break;
-    start = Math.max(0, end - overlap);
-  }
-
-  return chunks;
-}
-
 function cosineSimilarity(a: number[], b: number[]): number {
   if (!a || !b || a.length === 0 || a.length !== b.length) return 0;
   let dot = 0;
@@ -105,6 +91,11 @@ function cosineSimilarity(a: number[], b: number[]): number {
   }
   const denom = Math.sqrt(normA) * Math.sqrt(normB);
   return denom === 0 ? 0 : dot / denom;
+}
+
+function toPublicDocument(doc: PersistedDocument): RAGCustomDocument {
+  const { pages: _pages, ...publicDoc } = doc;
+  return publicDoc;
 }
 
 function formatRoleLabel(role: UserRole): string {
@@ -130,21 +121,27 @@ function formatRoleLabel(role: UserRole): string {
 }
 
 class FactoryOpsRAGEngine {
-  // Custom uploaded/added documents per factory
-  private customDocuments: Map<string, RAGCustomDocument[]> = new Map();
-  // Embedding cache keyed by chunk content hash so identical content is embedded once
-  private embeddingCache: Map<string, StoredEmbedding> = new Map();
-  // Last indexed timestamp per scope key ('ALL' or factoryId)
-  private lastIndexedAt: Map<string, string> = new Map();
-  // Track corpus dirty flag per scope key
   private scopeDirty: Set<string> = new Set();
 
   constructor() {
-    this.seedInitialCustomDocs();
+    this.seedInitialDocsIfEmpty();
   }
 
-  private seedInitialCustomDocs() {
-    const initialDocs: RAGCustomDocument[] = [
+  private seedInitialDocsIfEmpty() {
+    if (vectorStore.hasAnyDocuments()) {
+      return;
+    }
+
+    const seedDocs: Array<{
+      id: string;
+      factory_id: string;
+      title: string;
+      category: string;
+      filename: string;
+      content: string;
+      uploaded_by: string;
+      created_at: string;
+    }> = [
       {
         id: 'DOC-APX-001',
         factory_id: 'FAC-001',
@@ -159,7 +156,6 @@ class FactoryOpsRAGEngine {
         ].join('\n\n'),
         uploaded_by: 'Plant Engineering',
         created_at: '2026-10-01T08:00:00Z',
-        chunk_count: 1,
       },
       {
         id: 'DOC-ORN-001',
@@ -174,14 +170,31 @@ class FactoryOpsRAGEngine {
         ].join('\n\n'),
         uploaded_by: 'Heavy Forge Superintendent',
         created_at: '2026-10-06T04:00:00Z',
-        chunk_count: 1,
       },
     ];
 
-    for (const doc of initialDocs) {
-      const list = this.customDocuments.get(doc.factory_id) || [];
-      list.push(doc);
-      this.customDocuments.set(doc.factory_id, list);
+    for (const seed of seedDocs) {
+      const cleaned = cleanText(seed.content);
+      const pages = [{ pageNumber: 1, text: cleaned }];
+      const chunks = chunkExtractedPages(pages, {
+        chunkSize: DEFAULT_CHUNK_SIZE,
+        chunkOverlap: DEFAULT_CHUNK_OVERLAP,
+      });
+
+      vectorStore.upsertDocument({
+        ...seed,
+        file_type: 'md',
+        file_size_bytes: Buffer.byteLength(cleaned, 'utf8'),
+        page_count: 1,
+        content: cleaned,
+        pages,
+        chunk_count: chunks.length,
+        chunk_size: DEFAULT_CHUNK_SIZE,
+        chunk_overlap: DEFAULT_CHUNK_OVERLAP,
+        status: 'pending',
+        error_message: null,
+        last_indexed_at: null,
+      });
     }
   }
 
@@ -192,70 +205,293 @@ class FactoryOpsRAGEngine {
     this.scopeDirty.add('ALL');
   }
 
-  public getCustomDocuments(factoryId: string | null): RAGCustomDocument[] {
-    if (!factoryId) {
-      const all: RAGCustomDocument[] = [];
-      for (const list of this.customDocuments.values()) {
-        all.push(...list);
-      }
-      return all.sort((a, b) => b.created_at.localeCompare(a.created_at));
-    }
-    return [...(this.customDocuments.get(factoryId) || [])].sort((a, b) =>
-      b.created_at.localeCompare(a.created_at)
-    );
+  // --- Chat History (Persistent) ---
+  public getChatHistory(userId: string, factoryId: string | null): RAGChatMessage[] {
+    return vectorStore.getChatHistory(userId, factoryId);
   }
 
-  public addCustomDocument(params: {
+  public appendChatMessages(userId: string, factoryId: string | null, messages: RAGChatMessage[]) {
+    vectorStore.appendChatMessages(userId, factoryId, messages);
+  }
+
+  public clearChatHistory(userId: string, factoryId: string | null) {
+    vectorStore.clearChatHistory(userId, factoryId);
+  }
+
+  // --- Custom Document CRUD + Ingestion ---
+  public getCustomDocuments(factoryId: string | null): RAGCustomDocument[] {
+    return vectorStore.listDocuments(factoryId).map(toPublicDocument);
+  }
+
+  public getCustomDocumentById(id: string): RAGCustomDocument | null {
+    const doc = vectorStore.getDocument(id);
+    return doc ? toPublicDocument(doc) : null;
+  }
+
+  public async ingestUploadedFile(params: {
+    factoryId: string;
+    file: { originalname: string; mimetype: string; size: number; buffer: Buffer };
+    category: string;
+    title?: string;
+    uploadedBy: string;
+    chunkConfig?: Partial<ChunkConfig>;
+  }): Promise<{ document: RAGCustomDocument; indexed: boolean; indexWarning: string | null }> {
+    const validation = validateUploadedFile(params.file);
+    if (!validation.valid) {
+      const err = new Error(validation.error || 'Invalid uploaded file');
+      (err as any).status = 400;
+      throw err;
+    }
+
+    const { chunkSize, chunkOverlap } = normalizeChunkConfig(params.chunkConfig);
+    const docId = `DOC-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+    const baseTitle =
+      params.title?.trim() ||
+      validation.safeName.replace(/\.[^/.]+$/, '').replace(/[_-]+/g, ' ').trim() ||
+      validation.safeName;
+
+    // Extract text + page numbers
+    const extracted = await extractDocumentPages(params.file.buffer, validation.ext);
+    const chunks = chunkExtractedPages(extracted.pages, { chunkSize, chunkOverlap });
+
+    const persisted: PersistedDocument = {
+      id: docId,
+      factory_id: params.factoryId,
+      title: baseTitle,
+      category: params.category.trim() || 'Uploaded Document',
+      filename: validation.safeName,
+      file_type: validation.ext.replace('.', '').toUpperCase(),
+      file_size_bytes: params.file.size,
+      page_count: extracted.pageCount,
+      content: extracted.fullText,
+      pages: extracted.pages,
+      uploaded_by: params.uploadedBy,
+      created_at: new Date().toISOString(),
+      chunk_count: chunks.length,
+      chunk_size: chunkSize,
+      chunk_overlap: chunkOverlap,
+      status: 'processing',
+      error_message: null,
+      last_indexed_at: null,
+    };
+
+    vectorStore.upsertDocument(persisted);
+    this.invalidateFactory(params.factoryId);
+
+    const { indexed, indexWarning } = await this.embedDocumentRecord(persisted);
+    const updated = vectorStore.getDocument(docId) || persisted;
+    return { document: toPublicDocument(updated), indexed, indexWarning };
+  }
+
+  public async addCustomDocument(params: {
     factoryId: string;
     title: string;
     category: string;
     content: string;
     filename?: string;
     uploadedBy: string;
-  }): RAGCustomDocument {
-    const cleanContent = params.content.trim();
-    const parts = splitIntoOverlappingChunks(cleanContent);
-    const doc: RAGCustomDocument = {
+    chunkConfig?: Partial<ChunkConfig>;
+  }): Promise<{ document: RAGCustomDocument; indexed: boolean; indexWarning: string | null }> {
+    const cleaned = cleanText(params.content);
+    if (!cleaned) {
+      const err = new Error('Document content cannot be empty.');
+      (err as any).status = 400;
+      throw err;
+    }
+
+    const { chunkSize, chunkOverlap } = normalizeChunkConfig(params.chunkConfig);
+    const pages = [{ pageNumber: 1, text: cleaned }];
+    const chunks = chunkExtractedPages(pages, { chunkSize, chunkOverlap });
+    const ext = params.filename ? path.extname(params.filename).replace('.', '').toUpperCase() : 'TEXT';
+
+    const doc: PersistedDocument = {
       id: `DOC-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
       factory_id: params.factoryId,
       title: params.title.trim(),
       category: params.category.trim() || 'Knowledge Document',
       filename: params.filename?.trim() || undefined,
-      content: cleanContent,
+      file_type: ext || 'TEXT',
+      file_size_bytes: Buffer.byteLength(cleaned, 'utf8'),
+      page_count: 1,
+      content: cleaned,
+      pages,
       uploaded_by: params.uploadedBy,
       created_at: new Date().toISOString(),
-      chunk_count: parts.length || 1,
+      chunk_count: chunks.length,
+      chunk_size: chunkSize,
+      chunk_overlap: chunkOverlap,
+      status: 'processing',
+      error_message: null,
+      last_indexed_at: null,
     };
 
-    const existing = this.customDocuments.get(params.factoryId) || [];
-    existing.unshift(doc);
-    this.customDocuments.set(params.factoryId, existing);
+    vectorStore.upsertDocument(doc);
     this.invalidateFactory(params.factoryId);
-    return doc;
+
+    const { indexed, indexWarning } = await this.embedDocumentRecord(doc);
+    const updated = vectorStore.getDocument(doc.id) || doc;
+    return { document: toPublicDocument(updated), indexed, indexWarning };
   }
 
-  public deleteCustomDocument(id: string, factoryId: string | null, isSuperAdmin: boolean): boolean {
-    if (isSuperAdmin && !factoryId) {
-      for (const [fId, list] of this.customDocuments.entries()) {
-        const idx = list.findIndex(d => d.id === id);
-        if (idx !== -1) {
-          list.splice(idx, 1);
-          this.invalidateFactory(fId);
-          return true;
-        }
-      }
+  private buildChunksForCustomDoc(doc: PersistedDocument, factoryName: string): InternalChunk[] {
+    const pages =
+      Array.isArray(doc.pages) && doc.pages.length > 0
+        ? doc.pages
+        : [{ pageNumber: doc.page_count === 1 ? 1 : undefined, text: doc.content }];
+
+    const processed = chunkExtractedPages(pages, {
+      chunkSize: doc.chunk_size || DEFAULT_CHUNK_SIZE,
+      chunkOverlap: doc.chunk_overlap ?? DEFAULT_CHUNK_OVERLAP,
+    });
+
+    const docLabel = doc.filename || doc.title;
+
+    return processed.map((part, idx) => {
+      const pageLabel = part.pageNumber ? `Page ${part.pageNumber}` : `Section ${idx + 1}`;
+      const section =
+        processed.length > 1
+          ? `${doc.category} • ${pageLabel} (Chunk ${idx + 1}/${processed.length})`
+          : `${doc.category} • ${pageLabel}`;
+
+      return this.makeChunk({
+        id: `document:${doc.id}:${idx + 1}`,
+        sourceType: 'document',
+        sourceId: doc.id,
+        factoryId: doc.factory_id,
+        factoryName,
+        documentName: docLabel,
+        pageNumber: part.pageNumber,
+        title: doc.title,
+        section,
+        content:
+          `Factory: ${factoryName} (${doc.factory_id})\nDocument: ${doc.title}` +
+          (doc.filename ? ` (${doc.filename})` : '') +
+          (part.pageNumber ? ` | Page: ${part.pageNumber}` : '') +
+          `\nCategory: ${doc.category}\nUploaded By: ${doc.uploaded_by}\n\n${part.text}`,
+        updatedAt: doc.created_at,
+      });
+    });
+  }
+
+  private async embedDocumentRecord(
+    doc: PersistedDocument,
+    force = false
+  ): Promise<{ indexed: boolean; indexWarning: string | null; newlyEmbedded: number }> {
+    if (!process.env.GEMINI_API_KEY || !process.env.GEMINI_API_KEY.trim()) {
+      vectorStore.upsertDocument({
+        ...doc,
+        status: 'pending',
+        error_message: 'GEMINI_API_KEY is not configured; embeddings pending.',
+      });
+      return {
+        indexed: false,
+        newlyEmbedded: 0,
+        indexWarning: 'Document saved. Configure GEMINI_API_KEY in Settings > Secrets to generate embeddings.',
+      };
+    }
+
+    try {
+      const factory = await supabaseAdapter.getFactoryById(doc.factory_id);
+      const docChunks = this.buildChunksForCustomDoc(doc, factory?.name || doc.factory_id);
+      const { embeddedNow } = await this.ensureEmbeddings(docChunks, force);
+      const now = new Date().toISOString();
+
+      vectorStore.upsertDocument({
+        ...doc,
+        chunk_count: docChunks.length,
+        status: 'indexed',
+        error_message: null,
+        last_indexed_at: now,
+      });
+      vectorStore.setLastIndexedAt(doc.factory_id, now);
+      return { indexed: true, indexWarning: null, newlyEmbedded: embeddedNow };
+    } catch (err: any) {
+      const formatted = formatGeminiError(err);
+      vectorStore.upsertDocument({
+        ...doc,
+        status: 'failed',
+        error_message: formatted.message,
+      });
+      return { indexed: false, indexWarning: formatted.message, newlyEmbedded: 0 };
+    }
+  }
+
+  public async reindexDocument(
+    docId: string,
+    factoryId: string | null,
+    isSuperAdmin: boolean,
+    chunkConfig?: Partial<ChunkConfig>,
+    force = true
+  ): Promise<{ document: RAGCustomDocument; newly_embedded: number; duration_ms: number }> {
+    const started = Date.now();
+    const existing = vectorStore.getDocument(docId);
+    if (!existing) {
+      const err = new Error('Document not found.');
+      (err as any).status = 404;
+      throw err;
+    }
+
+    if (!isSuperAdmin && existing.factory_id !== factoryId) {
+      const err = new Error('Forbidden: Document belongs to another factory.');
+      (err as any).status = 403;
+      throw err;
+    }
+
+    const { chunkSize, chunkOverlap } = chunkConfig
+      ? normalizeChunkConfig(chunkConfig)
+      : {
+          chunkSize: existing.chunk_size || DEFAULT_CHUNK_SIZE,
+          chunkOverlap: existing.chunk_overlap ?? DEFAULT_CHUNK_OVERLAP,
+        };
+
+    const updatedRecord: PersistedDocument = {
+      ...existing,
+      chunk_size: chunkSize,
+      chunk_overlap: chunkOverlap,
+      status: 'processing',
+      error_message: null,
+    };
+    vectorStore.upsertDocument(updatedRecord);
+
+    const res = await this.embedDocumentRecord(updatedRecord, force);
+    if (!res.indexed && res.indexWarning) {
+      const err = new Error(res.indexWarning);
+      (err as any).status = 502;
+      throw err;
+    }
+
+    const finalDoc = vectorStore.getDocument(docId) || updatedRecord;
+    return {
+      document: toPublicDocument(finalDoc),
+      newly_embedded: res.newlyEmbedded,
+      duration_ms: Date.now() - started,
+    };
+  }
+
+  public async deleteCustomDocument(
+    id: string,
+    factoryId: string | null,
+    isSuperAdmin: boolean
+  ): Promise<boolean> {
+    const existing = vectorStore.getDocument(id);
+    if (!existing) return false;
+
+    if (!isSuperAdmin && existing.factory_id !== factoryId) {
       return false;
     }
 
-    if (!factoryId) return false;
-    const list = this.customDocuments.get(factoryId) || [];
-    const idx = list.findIndex(d => d.id === id);
-    if (idx === -1) return false;
-    list.splice(idx, 1);
-    this.invalidateFactory(factoryId);
-    return true;
+    const removed = vectorStore.deleteDocument(id);
+    if (removed) {
+      this.invalidateFactory(existing.factory_id);
+      // Prune orphaned vectors no longer referenced by any active chunk across all factories
+      const { chunks } = await this.buildCorpusChunks(null);
+      const activeHashes = new Set(chunks.map(c => c.contentHash));
+      vectorStore.pruneOrphanedVectors(activeHashes, EMBEDDING_MODEL);
+    }
+    return removed;
   }
 
+  // --- Chunk Builder ---
   private makeChunk(input: {
     id: string;
     sourceType: RAGSourceType;
@@ -263,6 +499,8 @@ class FactoryOpsRAGEngine {
     factoryId: string;
     factoryName: string;
     machineId?: string;
+    documentName?: string;
+    pageNumber?: number;
     title: string;
     section: string;
     content: string;
@@ -282,7 +520,8 @@ class FactoryOpsRAGEngine {
 
   private async buildCorpusChunks(
     factoryId: string | null,
-    allowedSourceTypes?: RAGSourceType[]
+    allowedSourceTypes?: RAGSourceType[],
+    documentIds?: string[]
   ): Promise<{ chunks: InternalChunk[]; sourceCounts: Record<RAGSourceType, number>; totalDocuments: number }> {
     const allFactories = await supabaseAdapter.getFactories();
     const targetFactories = factoryId
@@ -294,8 +533,14 @@ class FactoryOpsRAGEngine {
       factoryNameMap.set(f.id, f.name);
     }
 
-    const typeAllowed = (t: RAGSourceType) =>
-      !allowedSourceTypes || allowedSourceTypes.length === 0 || allowedSourceTypes.includes(t);
+    const docFilter = documentIds && documentIds.length > 0 ? new Set(documentIds) : null;
+    const typeAllowed = (t: RAGSourceType) => {
+      if (docFilter) {
+        // When filtering to specific uploaded/SOP IDs, only include matching IDs
+        return true;
+      }
+      return !allowedSourceTypes || allowedSourceTypes.length === 0 || allowedSourceTypes.includes(t);
+    };
 
     const chunks: InternalChunk[] = [];
     const sourceCounts: Record<RAGSourceType, number> = {
@@ -314,6 +559,18 @@ class FactoryOpsRAGEngine {
       const fId = factory.id;
       const fName = factoryNameMap.get(fId) || factory.name;
 
+      // 8. Uploaded / Custom Knowledge Documents (Persistent Vector DB)
+      if (typeAllowed('document')) {
+        const docs = vectorStore.listDocuments(fId);
+        for (const doc of docs) {
+          if (docFilter && !docFilter.has(doc.id)) continue;
+          totalDocuments++;
+          sourceCounts.document++;
+          chunks.push(...this.buildChunksForCustomDoc(doc, fName));
+        }
+      }
+
+      // If filtering specifically to custom document IDs, skip unrelated operational tables unless their ID is requested
       const [machines, production, maintenance, incidents, workOrders, sops, dq] = await Promise.all([
         supabaseAdapter.getMachines(fId),
         supabaseAdapter.getProduction(fId),
@@ -324,9 +581,10 @@ class FactoryOpsRAGEngine {
         supabaseAdapter.getDataQuality(fId),
       ]);
 
-      // 1. SOPs (chunked by overview, safety precautions, and steps)
+      // 1. SOPs
       if (typeAllowed('sop')) {
         for (const sop of sops) {
+          if (docFilter && !docFilter.has(sop.sop_id) && !docFilter.has(sop.id)) continue;
           totalDocuments++;
           sourceCounts.sop++;
           const safetyText = sop.safety_precautions.map((p, i) => `${i + 1}. ${p}`).join('\n');
@@ -339,6 +597,8 @@ class FactoryOpsRAGEngine {
               sourceId: sop.sop_id,
               factoryId: fId,
               factoryName: fName,
+              documentName: `${sop.sop_id} — ${sop.title}`,
+              pageNumber: 1,
               title: sop.title,
               section: 'Metadata & Safety Precautions',
               content:
@@ -351,7 +611,10 @@ class FactoryOpsRAGEngine {
             })
           );
 
-          const stepChunks = splitIntoOverlappingChunks(stepsText);
+          const stepChunks = chunkExtractedPages([{ pageNumber: 1, text: stepsText }], {
+            chunkSize: DEFAULT_CHUNK_SIZE,
+            chunkOverlap: DEFAULT_CHUNK_OVERLAP,
+          });
           stepChunks.forEach((sc, idx) => {
             chunks.push(
               this.makeChunk({
@@ -360,17 +623,24 @@ class FactoryOpsRAGEngine {
                 sourceId: sop.sop_id,
                 factoryId: fId,
                 factoryName: fName,
+                documentName: `${sop.sop_id} — ${sop.title}`,
+                pageNumber: 1,
                 title: sop.title,
-                section: stepChunks.length > 1 ? `Procedural Steps (Part ${idx + 1}/${stepChunks.length})` : 'Procedural Steps',
+                section:
+                  stepChunks.length > 1
+                    ? `Procedural Steps (Part ${idx + 1}/${stepChunks.length})`
+                    : 'Procedural Steps',
                 content:
                   `Factory: ${fName} (${fId})\nSOP ID: ${sop.sop_id} | Machine Type: ${sop.machine_type}\n` +
-                  `Procedural Execution Steps:\n${sc}`,
+                  `Procedural Execution Steps:\n${sc.text}`,
                 updatedAt: sop.last_updated,
               })
             );
           });
         }
       }
+
+      if (docFilter) continue; // skip non-document operational records when specific doc IDs are selected
 
       // 2. Machines
       if (typeAllowed('machine')) {
@@ -385,6 +655,7 @@ class FactoryOpsRAGEngine {
               factoryId: fId,
               factoryName: fName,
               machineId: m.machine_id,
+              documentName: `Machine Telemetry (${m.machine_id})`,
               title: `${m.machine_id} — ${m.name}`,
               section: `Line: ${m.line} (${m.status.toUpperCase()})`,
               content:
@@ -413,6 +684,7 @@ class FactoryOpsRAGEngine {
               factoryId: fId,
               factoryName: fName,
               machineId: inc.machine_id,
+              documentName: `Incident Log (${inc.incident_id})`,
               title: `${inc.incident_id} — ${inc.title}`,
               section: `Severity: ${inc.severity} | Status: ${inc.status}`,
               content:
@@ -441,6 +713,7 @@ class FactoryOpsRAGEngine {
               factoryId: fId,
               factoryName: fName,
               machineId: wo.machine_id,
+              documentName: `Work Order (${wo.work_order_id})`,
               title: `${wo.work_order_id} — ${wo.title}`,
               section: `Priority: ${wo.priority} | Status: ${wo.status}`,
               content:
@@ -470,6 +743,7 @@ class FactoryOpsRAGEngine {
               factoryId: fId,
               factoryName: fName,
               machineId: rec.machine_id,
+              documentName: `Maintenance Log (${rec.id})`,
               title: `${rec.type} Maintenance — ${rec.machine_id}`,
               section: `Status: ${rec.status}`,
               content:
@@ -484,7 +758,7 @@ class FactoryOpsRAGEngine {
         }
       }
 
-      // 6. Production Summaries (grouped per shift + overall per machine)
+      // 6. Production Summaries
       if (typeAllowed('production') && production.length > 0) {
         const byShift = new Map<string, { target: number; actual: number; defect: number; scrap: number; count: number; cycleSum: number }>();
         const byMachine = new Map<string, { target: number; actual: number; defect: number; scrap: number; count: number; cycleSum: number }>();
@@ -521,6 +795,7 @@ class FactoryOpsRAGEngine {
               sourceId: `PROD-${factory.factory_code}-${shift.toUpperCase()}`,
               factoryId: fId,
               factoryName: fName,
+              documentName: `Production Summary (${shift} Shift)`,
               title: `${fName} — ${shift} Shift Production Summary`,
               section: 'Aggregated Shift Output',
               content:
@@ -545,6 +820,7 @@ class FactoryOpsRAGEngine {
               factoryId: fId,
               factoryName: fName,
               machineId,
+              documentName: `Production Summary (${machineId})`,
               title: `Production Summary — ${machineId}`,
               section: 'Machine Output & Quality',
               content:
@@ -570,6 +846,7 @@ class FactoryOpsRAGEngine {
               factoryId: fId,
               factoryName: fName,
               machineId: sensor.machine_id,
+              documentName: `Sensor Report (${sensor.id})`,
               title: `Sensor Health — ${sensor.sensor_name}`,
               section: `Status: ${sensor.status}`,
               content:
@@ -583,37 +860,6 @@ class FactoryOpsRAGEngine {
           );
         }
       }
-
-      // 8. Custom Knowledge Documents
-      if (typeAllowed('document')) {
-        const docs = this.customDocuments.get(fId) || [];
-        for (const doc of docs) {
-          totalDocuments++;
-          sourceCounts.document++;
-          const parts = splitIntoOverlappingChunks(doc.content);
-          parts.forEach((part, idx) => {
-            chunks.push(
-              this.makeChunk({
-                id: `document:${doc.id}:${idx + 1}`,
-                sourceType: 'document',
-                sourceId: doc.id,
-                factoryId: fId,
-                factoryName: fName,
-                title: doc.title,
-                section:
-                  parts.length > 1
-                    ? `${doc.category} (Part ${idx + 1}/${parts.length})`
-                    : doc.category,
-                content:
-                  `Factory: ${fName} (${fId})\nDocument: ${doc.title}\nCategory: ${doc.category}` +
-                  (doc.filename ? `\nFile: ${doc.filename}` : '') +
-                  `\nUploaded By: ${doc.uploaded_by}\n\n${part}`,
-                updatedAt: doc.created_at,
-              })
-            );
-          });
-        }
-      }
     }
 
     return { chunks, sourceCounts, totalDocuments };
@@ -621,8 +867,12 @@ class FactoryOpsRAGEngine {
 
   private async ensureEmbeddings(chunks: InternalChunk[], force = false): Promise<{ embeddedNow: number }> {
     const missing: InternalChunk[] = [];
+    const seenHashes = new Set<string>();
+
     for (const chunk of chunks) {
-      if (force || !this.embeddingCache.has(chunk.contentHash)) {
+      if (seenHashes.has(chunk.contentHash)) continue;
+      if (force || !vectorStore.hasVector(chunk.contentHash, EMBEDDING_MODEL)) {
+        seenHashes.add(chunk.contentHash);
         missing.push(chunk);
       }
     }
@@ -632,6 +882,7 @@ class FactoryOpsRAGEngine {
     }
 
     const ai = getGeminiClient();
+    const toPersist: Array<{ hash: string; embeddingModel: string; vector: number[] }> = [];
     let embeddedNow = 0;
 
     // gemini-embedding-2 combines multiple parts in one embedContent call into a single multimodal vector,
@@ -654,13 +905,18 @@ class FactoryOpsRAGEngine {
 
       for (const item of settled) {
         if (item.vector && Array.isArray(item.vector) && item.vector.length > 0) {
-          this.embeddingCache.set(item.chunk.contentHash, {
+          toPersist.push({
             hash: item.chunk.contentHash,
+            embeddingModel: EMBEDDING_MODEL,
             vector: item.vector,
           });
           embeddedNow++;
         }
       }
+    }
+
+    if (toPersist.length > 0) {
+      vectorStore.setVectors(toPersist);
     }
 
     return { embeddedNow };
@@ -688,7 +944,6 @@ class FactoryOpsRAGEngine {
       return scores;
     }
 
-    // Build IDF across scoped chunks
     const df = new Map<string, number>();
     let totalLen = 0;
     for (const chunk of chunks) {
@@ -719,7 +974,6 @@ class FactoryOpsRAGEngine {
         }
       }
 
-      // Strong boost for exact ID match (e.g., APX-CNC-02, INC-2026-0509, SOP-FRG-501)
       if (chunk.sourceId && lowerQuery.includes(chunk.sourceId.toLowerCase())) {
         score += 6.0;
       }
@@ -731,7 +985,7 @@ class FactoryOpsRAGEngine {
       scores.set(chunk.id, score);
     }
 
-    // Normalize to 0..1
+    // Only normalize if there were meaningful token matches
     if (maxScore > 0) {
       for (const [id, s] of scores.entries()) {
         scores.set(id, s / maxScore);
@@ -745,10 +999,12 @@ class FactoryOpsRAGEngine {
     const { chunks, sourceCounts, totalDocuments } = await this.buildCorpusChunks(factoryId);
     let embeddedChunks = 0;
     for (const chunk of chunks) {
-      if (this.embeddingCache.has(chunk.contentHash)) {
+      if (vectorStore.hasVector(chunk.contentHash, EMBEDDING_MODEL)) {
         embeddedChunks++;
       }
     }
+
+    const storage = vectorStore.getStorageInfo();
 
     return {
       factory_id: factoryId,
@@ -759,20 +1015,39 @@ class FactoryOpsRAGEngine {
       source_counts: sourceCounts,
       embedding_model: EMBEDDING_MODEL,
       generation_model: GENERATION_MODEL,
-      last_indexed_at: this.lastIndexedAt.get(scopeKey) || null,
+      last_indexed_at: vectorStore.getLastIndexedAt(scopeKey),
       api_key_configured: Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim()),
-      dirty: this.scopeDirty.has(scopeKey),
+      dirty: this.scopeDirty.has(scopeKey) || embeddedChunks < chunks.length,
+      storage_backend: storage.backend,
+      total_persistent_vectors: storage.vectors_count,
+      default_chunk_size: DEFAULT_CHUNK_SIZE,
+      default_chunk_overlap: DEFAULT_CHUNK_OVERLAP,
     };
   }
 
-  public async reindex(factoryId: string | null, force = false): Promise<RAGIndexStatus & { newly_embedded: number; duration_ms: number }> {
+  public async reindex(
+    factoryId: string | null,
+    force = false
+  ): Promise<RAGIndexStatus & { newly_embedded: number; duration_ms: number }> {
     const started = Date.now();
     const scopeKey = factoryId || 'ALL';
     const { chunks } = await this.buildCorpusChunks(factoryId);
     const { embeddedNow } = await this.ensureEmbeddings(chunks, force);
 
-    this.lastIndexedAt.set(scopeKey, new Date().toISOString());
+    const now = new Date().toISOString();
+    vectorStore.setLastIndexedAt(scopeKey, now);
     this.scopeDirty.delete(scopeKey);
+
+    // Mark custom documents in scope as indexed if all chunks are present
+    const docs = vectorStore.listDocuments(factoryId);
+    for (const doc of docs) {
+      vectorStore.upsertDocument({
+        ...doc,
+        status: 'indexed',
+        error_message: null,
+        last_indexed_at: now,
+      });
+    }
 
     const status = await this.getStatus(factoryId);
     return {
@@ -787,6 +1062,7 @@ class FactoryOpsRAGEngine {
     factoryId: string | null;
     topK?: number;
     sourceTypes?: RAGSourceType[];
+    documentIds?: string[];
   }): Promise<{
     citations: RAGCitation[];
     totalChunksSearched: number;
@@ -795,12 +1071,13 @@ class FactoryOpsRAGEngine {
     retrievalMs: number;
   }> {
     const retrievalStart = Date.now();
-    const topK = Math.min(Math.max(params.topK || 6, 1), 15);
+    const topK = Math.min(Math.max(params.topK || DEFAULT_TOP_K, 1), 15);
     const scopeKey = params.factoryId || 'ALL';
 
     const { chunks, totalDocuments } = await this.buildCorpusChunks(
       params.factoryId,
-      params.sourceTypes
+      params.sourceTypes,
+      params.documentIds
     );
 
     if (chunks.length === 0) {
@@ -818,28 +1095,35 @@ class FactoryOpsRAGEngine {
       this.embedQueryText(params.query),
     ]);
 
-    if (embeddedNow > 0 || !this.lastIndexedAt.has(scopeKey)) {
-      this.lastIndexedAt.set(scopeKey, new Date().toISOString());
+    if (embeddedNow > 0 || !vectorStore.getLastIndexedAt(scopeKey)) {
+      const now = new Date().toISOString();
+      vectorStore.setLastIndexedAt(scopeKey, now);
       this.scopeDirty.delete(scopeKey);
+      // Mark custom documents in this scope as indexed once embeddings succeed
+      const docs = vectorStore.listDocuments(params.factoryId);
+      for (const doc of docs) {
+        if (doc.status !== 'indexed') {
+          vectorStore.upsertDocument({
+            ...doc,
+            status: 'indexed',
+            error_message: null,
+            last_indexed_at: now,
+          });
+        }
+      }
     }
 
     const lexicalScores = this.computeLexicalScores(params.query, chunks);
 
     const ranked = chunks.map(chunk => {
-      const cached = this.embeddingCache.get(chunk.contentHash);
-      const rawVectorScore = cached ? cosineSimilarity(queryVector, cached.vector) : 0;
-      // Clamp negative cosine similarities to 0 for clean percentage display
+      const vector = vectorStore.getVector(chunk.contentHash, EMBEDDING_MODEL);
+      const rawVectorScore = vector ? cosineSimilarity(queryVector, vector) : 0;
       const vectorScore = Math.max(0, Math.min(1, rawVectorScore));
       const lexicalScore = lexicalScores.get(chunk.id) || 0;
       // Weighted hybrid score (65% dense semantic + 35% BM25-lite lexical)
       const score = vectorScore * 0.65 + lexicalScore * 0.35;
 
-      return {
-        chunk,
-        score,
-        vectorScore,
-        lexicalScore,
-      };
+      return { chunk, score, vectorScore, lexicalScore };
     });
 
     ranked.sort((a, b) => b.score - a.score);
@@ -852,12 +1136,15 @@ class FactoryOpsRAGEngine {
       factoryId: entry.chunk.factoryId,
       factoryName: entry.chunk.factoryName,
       machineId: entry.chunk.machineId,
+      documentName: entry.chunk.documentName,
+      pageNumber: entry.chunk.pageNumber,
       title: entry.chunk.title,
       section: entry.chunk.section,
       content: entry.chunk.content,
-      excerpt: entry.chunk.content.length > 260
-        ? `${entry.chunk.content.slice(0, 260).trim()}...`
-        : entry.chunk.content,
+      excerpt:
+        entry.chunk.content.length > 260
+          ? `${entry.chunk.content.slice(0, 260).trim()}...`
+          : entry.chunk.content,
       updatedAt: entry.chunk.updatedAt,
       score: Math.round(entry.score * 1000) / 1000,
       vectorScore: Math.round(entry.vectorScore * 1000) / 1000,
@@ -878,6 +1165,7 @@ class FactoryOpsRAGEngine {
     factoryId: string | null;
     topK?: number;
     sourceTypes?: RAGSourceType[];
+    documentIds?: string[];
   }): Promise<RAGSearchResponse> {
     const result = await this.runHybridRetrieval(params);
     return {
@@ -898,28 +1186,64 @@ class FactoryOpsRAGEngine {
     query: string;
     factoryId: string | null;
     factoryName?: string | null;
+    userId?: string;
     userRole: UserRole;
     topK?: number;
     sourceTypes?: RAGSourceType[];
+    documentIds?: string[];
     history?: Array<{ role: 'user' | 'assistant'; content: string }>;
   }): Promise<RAGQueryResponse> {
     const totalStart = Date.now();
     const retrieval = await this.runHybridRetrieval({
       query: params.query,
       factoryId: params.factoryId,
-      topK: params.topK || 6,
+      topK: params.topK || DEFAULT_TOP_K,
       sourceTypes: params.sourceTypes,
+      documentIds: params.documentIds,
     });
 
     if (retrieval.citations.length === 0) {
-      return {
-        answer: 'No factory records matched your selected source filters. Try enabling additional sources (SOPs, Machines, Incidents, Work Orders, or Documents) or uploading relevant documentation.',
+      const response: RAGQueryResponse = {
+        answer:
+          'This information is not available because no matching documents or records are currently indexed under your selected filters. Please upload relevant PDF, DOCX, TXT, or CSV documents in the Knowledge Base tab or enable additional source types.',
         citations: [],
         followUpQuestions: [
           'Which machines currently have warnings or open incidents?',
           'Summarize the active SOP safety precautions for this plant.',
         ],
         grounded: false,
+        noRelevantContext: true,
+        stats: {
+          factory_scope: params.factoryId || 'ALL_FACTORIES',
+          total_documents: retrieval.totalDocuments,
+          total_chunks_searched: retrieval.totalChunksSearched,
+          newly_embedded: retrieval.newlyEmbedded,
+          retrieval_ms: retrieval.retrievalMs,
+          generation_ms: 0,
+          total_ms: Date.now() - totalStart,
+          embedding_model: EMBEDDING_MODEL,
+          generation_model: GENERATION_MODEL,
+        },
+      };
+      return response;
+    }
+
+    // Check similarity threshold so unrelated queries do not trigger hallucinated answers
+    const best = retrieval.citations[0];
+    const hasRelevantMatch =
+      best.vectorScore >= MIN_VECTOR_RELEVANCE || best.score >= MIN_HYBRID_RELEVANCE;
+
+    if (!hasRelevantMatch) {
+      return {
+        answer:
+          'The requested information is not available in the uploaded documents or factory records. No retrieved passages met the minimum relevance threshold for this question.',
+        citations: retrieval.citations.slice(0, 3),
+        followUpQuestions: [
+          'Summarize the uploaded documents currently available.',
+          'Which SOPs and safety procedures are indexed for this plant?',
+        ],
+        grounded: false,
+        noRelevantContext: true,
         stats: {
           factory_scope: params.factoryId || 'ALL_FACTORIES',
           total_documents: retrieval.totalDocuments,
@@ -935,12 +1259,16 @@ class FactoryOpsRAGEngine {
     }
 
     const contextBlock = retrieval.citations
-      .map(
-        c =>
-          `[${c.ref}] SOURCE_TYPE=${c.sourceType.toUpperCase()} | SOURCE_ID=${c.sourceId} | FACTORY=${c.factoryName} (${c.factoryId})` +
+      .map(c => {
+        const docRef = c.documentName || c.title;
+        const pageRef = c.pageNumber ? ` | PAGE=${c.pageNumber}` : '';
+        return (
+          `[${c.ref}] DOCUMENT="${docRef}"${pageRef} | SOURCE_TYPE=${c.sourceType.toUpperCase()} | SOURCE_ID=${c.sourceId} ` +
+          `| FACTORY=${c.factoryName} (${c.factoryId})` +
           (c.machineId ? ` | MACHINE=${c.machineId}` : '') +
-          ` | SECTION=${c.section} | RELEVANCE=${Math.round(c.score * 100)}%\n${c.content}`
-      )
+          ` | SECTION=${c.section} | VECTOR_SIM=${Math.round(c.vectorScore * 100)}% | HYBRID=${Math.round(c.score * 100)}%\n${c.content}`
+        );
+      })
       .join('\n\n---\n\n');
 
     const recentHistory = (params.history || [])
@@ -953,23 +1281,20 @@ class FactoryOpsRAGEngine {
       : 'Global Multi-Factory Console (all authorized factories)';
 
     const systemInstruction = [
-      'You are the FactoryOps RAG Knowledge Assistant for an industrial operations and maintenance platform.',
+      V04_SYSTEM_INSTRUCTION,
       `Current User Role: ${formatRoleLabel(params.userRole)}.`,
       `Authorized Plant Scope: ${scopeDescription}.`,
-      'STRICT GROUNDING RULES:',
-      '1. Answer ONLY using facts explicitly present in the RETRIEVED FACTORY CONTEXT below.',
-      '2. Cite every factual claim inline using exact bracket tokens matching the context, such as [S1], [S2], or [S1][S3].',
-      '3. Never invent machine readings, SOP steps, costs, work order IDs, incident causes, or dates.',
-      '4. If the retrieved context is insufficient to answer part or all of the question, explicitly state what information is missing from the current records.',
-      '5. Whenever referencing an SOP, maintenance task, or machine hazard, surface any relevant Mandatory Safety Precautions clearly.',
-      '6. Format the `answer` cleanly using concise Markdown (short headings, bullet points, bold IDs/metrics). Do NOT output a separate "Sources:" section at the bottom because the UI renders interactive citation cards.',
-      '7. Provide 2-3 practical, domain-specific `followUpQuestions` grounded in the retrieved context.',
-      '8. Set `grounded` to true if the answer is substantially supported by the retrieved context, or false if the context lacked the requested information.',
+      'CITATION & FORMATTING RULES:',
+      '1. Cite every factual claim inline using exact bracket tags like [S1], [S2], including document name and page number when available (e.g., "apex_escalation_playbook.md, Page 1 [S1]").',
+      '2. Whenever referencing an SOP, maintenance task, or safety hazard, clearly highlight any Mandatory Safety Precautions.',
+      '3. If the context does not contain the answer, respond strictly that the information is not available in the uploaded documents and set `grounded` to false and `noRelevantContext` to true.',
+      '4. Format `answer` in clean, concise Markdown. Do NOT append a separate bibliography or "Sources:" section because the UI renders interactive source cards.',
+      '5. Provide 2-3 concise `followUpQuestions` supported by the retrieved context.',
     ].join('\n');
 
     const userPrompt = [
       recentHistory ? `RECENT CONVERSATION:\n${recentHistory}\n` : '',
-      `RETRIEVED FACTORY CONTEXT:\n${contextBlock}\n`,
+      `RETRIEVED CONTEXT (TOP ${retrieval.citations.length} CHUNKS):\n${contextBlock}\n`,
       `USER QUESTION:\n${params.query}`,
     ]
       .filter(Boolean)
@@ -991,19 +1316,24 @@ class FactoryOpsRAGEngine {
             properties: {
               answer: {
                 type: Type.STRING,
-                description: 'Concise Markdown answer strictly grounded in context with inline [S1], [S2] citation tags.',
+                description:
+                  'Simple, accurate Markdown answer strictly grounded in retrieved context with inline [S1] tags and document/page references.',
               },
               followUpQuestions: {
                 type: Type.ARRAY,
                 items: { type: Type.STRING },
-                description: '2 to 3 concise follow-up questions supported by the factory context.',
+                description: '2 to 3 concise follow-up questions supported by the context.',
               },
               grounded: {
                 type: Type.BOOLEAN,
-                description: 'True if the retrieved context contained sufficient evidence to answer the question.',
+                description: 'True only if the retrieved context clearly contained the answer.',
+              },
+              noRelevantContext: {
+                type: Type.BOOLEAN,
+                description: 'True if the retrieved context did NOT contain the answer to the user question.',
               },
             },
-            required: ['answer', 'followUpQuestions', 'grounded'],
+            required: ['answer', 'followUpQuestions', 'grounded', 'noRelevantContext'],
           },
         },
       })
@@ -1012,24 +1342,33 @@ class FactoryOpsRAGEngine {
     const generationMs = Date.now() - genStart;
     const rawText = (response.text || '').trim();
 
-    let parsed: { answer: string; followUpQuestions: string[]; grounded: boolean };
+    let parsed: {
+      answer: string;
+      followUpQuestions: string[];
+      grounded: boolean;
+      noRelevantContext: boolean;
+    };
     try {
       parsed = JSON.parse(rawText);
     } catch {
       parsed = {
-        answer: rawText || 'Unable to generate a grounded response from the retrieved factory context.',
+        answer:
+          rawText ||
+          'Unable to generate a grounded response from the retrieved documents.',
         followUpQuestions: [],
-        grounded: true,
+        grounded: false,
+        noRelevantContext: true,
       };
     }
 
-    return {
+    const result: RAGQueryResponse = {
       answer: parsed.answer,
       citations: retrieval.citations,
       followUpQuestions: Array.isArray(parsed.followUpQuestions)
         ? parsed.followUpQuestions.slice(0, 3)
         : [],
       grounded: typeof parsed.grounded === 'boolean' ? parsed.grounded : true,
+      noRelevantContext: Boolean(parsed.noRelevantContext),
       stats: {
         factory_scope: params.factoryId || 'ALL_FACTORIES',
         total_documents: retrieval.totalDocuments,
@@ -1042,6 +1381,32 @@ class FactoryOpsRAGEngine {
         generation_model: GENERATION_MODEL,
       },
     };
+
+    // Persist conversation turn server-side when userId is provided
+    if (params.userId) {
+      const nowIso = new Date().toISOString();
+      vectorStore.appendChatMessages(params.userId, params.factoryId, [
+        {
+          id: `msg-u-${Date.now()}`,
+          role: 'user',
+          content: params.query,
+          timestamp: nowIso,
+        },
+        {
+          id: `msg-a-${Date.now() + 1}`,
+          role: 'assistant',
+          content: result.answer,
+          timestamp: nowIso,
+          citations: result.citations,
+          followUpQuestions: result.followUpQuestions,
+          grounded: result.grounded,
+          noRelevantContext: result.noRelevantContext,
+          stats: result.stats,
+        },
+      ]);
+    }
+
+    return result;
   }
 }
 

@@ -215,6 +215,8 @@ export type RAGSourceType =
   | 'data_quality'
   | 'document';
 
+export type RAGDocumentStatus = 'processing' | 'indexed' | 'pending' | 'failed';
+
 export interface RAGChunk {
   id: string;
   sourceType: RAGSourceType;
@@ -222,6 +224,8 @@ export interface RAGChunk {
   factoryId: string;
   factoryName: string;
   machineId?: string;
+  documentName?: string;
+  pageNumber?: number;
   title: string;
   section: string;
   content: string;
@@ -242,10 +246,18 @@ export interface RAGCustomDocument {
   title: string;
   category: string;
   filename?: string;
+  file_type?: string;
+  file_size_bytes?: number;
+  page_count?: number;
   content: string;
   uploaded_by: string;
   created_at: string;
   chunk_count: number;
+  chunk_size?: number;
+  chunk_overlap?: number;
+  status: RAGDocumentStatus;
+  error_message?: string | null;
+  last_indexed_at?: string | null;
 }
 
 export interface RAGIndexStatus {
@@ -260,6 +272,10 @@ export interface RAGIndexStatus {
   last_indexed_at: string | null;
   api_key_configured: boolean;
   dirty: boolean;
+  storage_backend?: string;
+  total_persistent_vectors?: number;
+  default_chunk_size?: number;
+  default_chunk_overlap?: number;
 }
 
 export interface RAGSearchResponse {
@@ -280,6 +296,7 @@ export interface RAGQueryResponse {
   citations: RAGCitation[];
   followUpQuestions: string[];
   grounded: boolean;
+  noRelevantContext?: boolean;
   stats: {
     factory_scope: string;
     total_documents: number;
@@ -301,7 +318,9 @@ export interface RAGChatMessage {
   citations?: RAGCitation[];
   followUpQuestions?: string[];
   grounded?: boolean;
+  noRelevantContext?: boolean;
   stats?: RAGQueryResponse['stats'];
   error?: string;
 }
+
 
